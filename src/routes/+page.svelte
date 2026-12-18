@@ -21,7 +21,7 @@
 	let emberSession: ReturnType<typeof prepareEmberModule> | undefined;
 	let closing = $state(false);
 	let emberBindings = $state<FlightBindings>();
-	let controlsOpen = $state(false);
+	let menuView = $state<'main' | 'controls' | 'online'>('main');
 	let status = $state<FlightStatus>();
 	let error = $state('');
 	let training: ReturnType<typeof startTraining> | undefined;
@@ -58,6 +58,7 @@
 	}
 
 	function startGame() {
+		menuView = 'main';
 		training?.startEncounter();
 		canvas?.focus({ preventScroll: true });
 	}
@@ -126,42 +127,50 @@
 	<canvas bind:this={canvas} tabindex="0" aria-label="Sky Blitz 3D 비행 훈련 화면"></canvas>
 	{#if (status?.state === 'ready' || status?.state === 'returning') && !error}
 		<div class="main-menu">
-			{#if controlsOpen}
-				<ControlGuide {embedded} bindings={emberBindings} back={() => { controlsOpen = false; }} />
+			{#if menuView === 'controls'}
+				<ControlGuide {embedded} bindings={emberBindings} back={() => { menuView = 'main'; }} />
+			{:else if menuView === 'online'}
+				<section class="online" aria-labelledby="online-title">
+					<h2 id="online-title">온라인 협동</h2>
+					{#if room}
+						<div class="invites">
+							<small>Ember 서버 {room.serverOrigin}</small>
+							<Invite title="모바일로 플레이" url={room.mobileUrl} />
+							<a href={room.pcUrl} target="_blank" rel="noopener noreferrer">PC로 플레이 링크 열기</a>
+							<button onclick={() => { pairing = room?.pairLink() ?? ''; }}>이 PC에 모바일 컨트롤러 연결</button>
+							{#if pairing}<Invite title="이 PC의 컨트롤러 · 2분" url={pairing} />{/if}
+							<button onclick={closeRoom}>온라인 방 닫기</button>
+						</div>
+					{:else if embedded}
+						<button disabled={opening || closing} onclick={startRoom}>{opening ? '연결 중' : 'Ember 방 열기'}</button>
+					{:else}
+						<p>Ember의 모듈 화면에서 이 게임을 열어 온라인 방을 만들 수 있습니다.</p>
+					{/if}
+					{#if roomMessage}<p role="status">{roomMessage}</p>{/if}
+					<button onclick={() => { menuView = 'main'; }}>메인 메뉴로</button>
+				</section>
 			{:else}
 				<section aria-label="메인 메뉴">
 					<h1>Sky Blitz</h1>
 					<button disabled={!status.canStart} onclick={startGame}>게임 시작</button>
-					<button onclick={() => { controlsOpen = true; }}>조작 정보</button>
+					<button onclick={() => { menuView = 'online'; }}>온라인 협동</button>
+					<button onclick={() => { menuView = 'controls'; }}>조작 정보</button>
 				</section>
 			{/if}
 		</div>
 	{:else if error || !status}
 		<div class="notice" role="status">{error || '훈련 장비 준비 중'}</div>
-	{:else if status.state === 'crashed' || status.state === 'complete'}
-		<button class="return-button" onclick={() => training?.restart()}>메인 메뉴로</button>
+	{:else}
+		{#if status.text.altitude}<output class="altitude">{status.text.altitude}</output>{/if}
+		{#if status.text.weapons}<output class="weapon-status">{status.text.weapons}</output>{/if}
+		{#if status.text.warning}<div class="warning" role="status">{status.text.warning}</div>{/if}
+		{#if status.text.message}<div class="notice" role="status">{status.text.message}</div>{/if}
+		{#if status.state === 'crashed' || status.state === 'complete'}
+			<button class="return-button" onclick={() => training?.restart()}>메인 메뉴로</button>
+		{/if}
 	{/if}
 
-	{#if status && !error}
-		<details class="online">
-			<summary>온라인 협동</summary>
-			{#if room}
-				<div class="invites">
-					<small>Ember 서버 {room.serverOrigin}</small>
-					<Invite title="모바일로 플레이" url={room.mobileUrl} />
-					<a href={room.pcUrl} target="_blank" rel="noopener noreferrer">PC로 플레이 링크 열기</a>
-					<button onclick={() => { pairing = room?.pairLink() ?? ''; }}>이 PC에 모바일 컨트롤러 연결</button>
-					{#if pairing}<Invite title="이 PC의 컨트롤러 · 2분" url={pairing} />{/if}
-					<button onclick={closeRoom}>온라인 방 닫기</button>
-				</div>
-			{:else if embedded}
-				<button disabled={opening || closing} onclick={startRoom}>{opening ? '연결 중' : 'Ember 방 열기'}</button>
-			{:else}
-				<p>Ember의 모듈 화면에서 이 게임을 열어 온라인 방을 만들 수 있습니다.</p>
-			{/if}
-			{#if roomMessage}<p role="status">{roomMessage}</p>{/if}
-		</details>
-	{/if}
+
 </main>
 {/if}
 
@@ -179,8 +188,13 @@
 	.main-menu button:not(:disabled):hover, .main-menu button:focus-visible { background: #fff0cf; }
 	.return-button { position: absolute; top: 48%; left: 50%; transform: translateX(-50%); }
 	.notice { position: absolute; top: 38%; left: 50%; transform: translate(-50%, -50%); width: max-content; max-width: 80%; padding: 0.7rem 1rem; text-align: center; background: #112b35e8; border: 1px solid #f5dbac70; pointer-events: none; }
-	.online { position: absolute; z-index: 2; top: 5.5rem; right: .8rem; max-width: min(18rem, 82vw); max-height: 70vh; overflow: auto; padding: .55rem .7rem; background: #10232ce8; border: 1px solid #65929b; border-radius: .4rem; }
-	.online summary { cursor: pointer; }
+	.altitude, .weapon-status, .warning { position: absolute; color: #fff4d8; font-size: .85rem; font-weight: 700; pointer-events: none; text-shadow: 0 1px 4px #10232c; }
+	.altitude { top: 1rem; right: 1rem; }
+	.weapon-status { bottom: 1rem; left: 50%; transform: translateX(-50%); white-space: nowrap; }
+	.warning { top: 21%; left: 50%; transform: translateX(-50%); padding: .4rem .65rem; background: #622524; border: 1px solid #f98e76; }
+	.online { pointer-events: auto; max-width: min(28rem, calc(100vw - 2rem)); max-height: 84dvh; overflow: auto; box-sizing: border-box; padding: 1rem; background: #10232cf5; border: 1px solid #65929b; }
+	.online h2 { margin: 0; font-size: 1.35rem; }
+	.online p { font-size: .85rem; }
 	.online button { color: inherit; background: #234854; border: 1px solid #65929b; border-radius: .4rem; padding: .45rem .6rem; font: inherit; cursor: pointer; }
 	.online a { color: #a7faed; }
 	.invites { display: grid; gap: .55rem; margin-top: .55rem; }

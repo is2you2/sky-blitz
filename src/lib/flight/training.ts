@@ -1,3 +1,4 @@
+import { damageBarDuration, recordDamage, trailingHealth, type DamageBar } from './damage-bar';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { bindFlightInput, type FlightControls } from './input';
@@ -33,7 +34,7 @@ type Target = {
 	velocity: THREE.Vector3;
 	health: number;
 	maxHealth: number;
-	hitBarUntil: number;
+	damageBar?: DamageBar;
 	object: THREE.Group;
 	radius: number;
 	weapon: 'gun' | 'missile' | 'none';
@@ -65,15 +66,18 @@ type Shot = {
 export type FlightStatus = {
 	state: 'ready' | 'returning' | 'flying' | 'complete' | 'falling' | 'crashed';
 	canStart: boolean;
+	text: FlightText;
+};
+
+type FlightText = {
+	altitude?: string;
+	weapons?: string;
+	warning?: string;
+	message?: string;
 };
 
 type FlightHud = {
-	altitude: number;
 	lock: 'searching' | 'acquiring' | 'locked';
-	missileWait: number;
-	flareWait: number;
-	incoming: boolean;
-	lockedByEnemy: boolean;
 	aim?: ScreenPoint;
 	marker?: ScreenPoint;
 	radar: Radar;
@@ -84,9 +88,9 @@ type Pilot = ReturnType<typeof createPilot>;
 function createPilot(slot: number, controls?: () => FlightControls) {
 	return {
 		slot, controls, object: new THREE.Group(), airframe: new THREE.Group(), camera: new THREE.PerspectiveCamera(38, 1, 0.3, 550),
-		wreckage: createWreckage(), returnFrom: new THREE.Vector3(), returnView: undefined as THREE.Vector3 | undefined, fallVelocity: new THREE.Vector3(),
+		cameraHeading: 0, wreckage: createWreckage(), returnFrom: new THREE.Vector3(), returnView: undefined as THREE.Vector3 | undefined, fallVelocity: new THREE.Vector3(),
 		direction: new THREE.Vector3(0, 0, -1), state: 'ready' as FlightStatus['state'],
-		speed: cruiseSpeed, health: playerHealth, hitBarUntil: 0, cooldown: 0, lockTarget: undefined as Target | undefined,
+		speed: cruiseSpeed, health: playerHealth, damageBar: undefined as DamageBar | undefined, cooldown: 0, lockTarget: undefined as Target | undefined,
 		lockTime: 0, nextMissile: 0, nextFlare: 0, flareUntil: 0,
 		missileFired: false, flareFired: false,
 		output: undefined as { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D; stream: MediaStream } | undefined
@@ -221,16 +225,24 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			nextLaunch: kind === 'carrier' ? time + 8 : undefined,
 			patrolAngle: 0, patrolSpeed: patrol === 'air' ? cruiseSpeed * fighterSpeedRatio : 2.88,
 			weapon, aim: forward.clone().applyAxisAngle(worldUp, heading), velocity: new THREE.Vector3(),
-			nextAttack: 0.8, health, maxHealth: health, hitBarUntil: 0,
+			nextAttack: 0.8, health, maxHealth: health, damageBar: undefined,
 			maneuver: patrol === 'air' ? createFighterManeuver(phase % 2 !== 0, phase % 2 === 0 ? -1 : 1) : undefined,
 			turret: createTurret(object), attackPass: false, lockSince: 0
 		});
 	}
 
 	function updateCamera(pilot: Pilot, dt: number) {
-		cameraGoal.copy(pilot.returnView ?? pilot.object.position).add(cameraOffset);
-		pilot.camera.position.lerp(cameraGoal, 1 - Math.exp(-9 * dt));
-		pilot.camera.lookAt(cameraLook.copy(pilot.camera.position).add(cameraView));
+		const { direction } = pilot;
+		const horizontal = Math.hypot(direction.x, direction.z);
+		const desiredHeading = pilot.returnView || pilot.state === 'ready'
+			? 0 : horizontal > 0.1 ? Math.atan2(-direction.x, -direction.z) : pilot.cameraHeading;
+		const delta = desiredHeading - pilot.cameraHeading;
+		pilot.cameraHeading += Math.atan2(Math.sin(delta), Math.cos(delta)) * (1 - Math.exp(-2.05 * dt));
+		cameraGoal.copy(cameraOffset).applyAxisAngle(worldUp, pilot.cameraHeading)
+			.add(pilot.returnView ?? pilot.object.position);
+		pilot.camera.position.lerp(cameraGoal, 1 - Math.exp(-7 * dt));
+		cameraLook.copy(cameraView).applyAxisAngle(worldUp, pilot.cameraHeading).add(pilot.camera.position);
+		pilot.camera.lookAt(cameraLook);
 	}
 
 	function formationAt(pilot: Pilot, origin: THREE.Vector3, result: THREE.Vector3) {
@@ -245,9 +257,12 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		pilot.object.quaternion.identity();
 		pilot.airframe.rotation.z = 0;
 		pilot.direction.copy(forward);
-		if (!pilot.returnView) pilot.camera.position.copy(pilot.object.position).add(cameraOffset);
+		if (!pilot.returnView) {
+			pilot.cameraHeading = 0;
+			pilot.camera.position.copy(pilot.object.position).add(cameraOffset);
+		}
 		Object.assign(pilot, {
-			state: 'ready', speed: cruiseSpeed, health: playerHealth, hitBarUntil: 0, cooldown: 0, lockTarget: undefined,
+			state: 'ready', speed: cruiseSpeed, health: playerHealth, damageBar: undefined, cooldown: 0, lockTarget: undefined,
 			lockTime: 0, nextMissile: 0, nextFlare: 0, flareUntil: 0,
 			missileFired: false, flareFired: false
 		});
@@ -655,7 +670,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			startHitSmoke(pilot.object);
 			audio.play('missileHit', point);
 		}
-		pilot.hitBarUntil = hudTime + 1.4;
+		pilot.damageBar = recordDamage(pilot.damageBar, pilot.health, hudTime);
 		pilot.health = Math.max(0, pilot.health - (shot.kind === 'gun' ? gun.damage : missile.damage));
 		if (pilot.health > 0) return;
 		if (pilot.state === 'flying') {
@@ -749,7 +764,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 							audio.play('missileHit', closest);
 							if (victim.patrol === 'air') startHitSmoke(victim.object);
 						}
-						victim.hitBarUntil = hudTime + 1.4;
+						victim.damageBar = recordDamage(victim.damageBar, victim.health, hudTime);
 						victim.health = Math.max(0, victim.health - (shot.kind === 'gun' ? gun.damage : missile.damage));
 						if (victim.health === 0) removeTarget(victim);
 						hit = true;
@@ -869,10 +884,9 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			addContact(center, 'enemy');
 			viewPoint.copy(center).applyMatrix4(camera.matrixWorldInverse);
 			if (screenPoint(center, camera)) continue;
-			// A point behind the camera must use its world bearing, since projection flips it.
-			const behind = viewPoint.z >= 0;
-			const dx = (behind ? target.object.position.x - origin.x : viewPoint.x) / camera.aspect;
-			const dy = behind ? Math.max(1, target.object.position.z - origin.z) : -viewPoint.y;
+			// Use camera space so off-screen bearings rotate with the view.
+			const dx = viewPoint.x / camera.aspect;
+			const dy = viewPoint.z >= 0 ? Math.max(1, viewPoint.z) : -viewPoint.y;
 			const limit = Math.max(Math.abs(dx) / 47, Math.abs(dy) / 35);
 			if (limit <= 0) continue;
 			edges.push({ x: 50 + dx / limit, y: 50 + dy / limit, angle: Math.atan2(dy, dx * camera.aspect) });
@@ -945,39 +959,67 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			? screenPoint(aimPoint.copy(pilot.object.position).addScaledVector(pilot.direction, 70), pilot.camera)
 			: undefined;
 		return {
-			altitude: Math.round(pilot.object.position.y), lock,
+			lock,
 			...navigationFor(pilot),
-			missileWait: Math.max(0, pilot.nextMissile - time), flareWait: Math.max(0, pilot.nextFlare - time),
-			lockedByEnemy: targets.some((enemy) => enemy.lockVictim === pilot),
-			incoming: shots.some((shot) => shot.victim === pilot && shot.kind === 'missile' && shot.guided),
 			aim,
 			marker: target ? screenPoint(centerOf(target, targetCenter), pilot.camera) : undefined
 		};
 	}
 
+	function textFor(pilot: Pilot): FlightText {
+		if (pilot.state === 'ready' || pilot.state === 'returning') {
+			return { message: pilot.slot === 0 ? undefined : '호스트의 게임 시작 대기' };
+		}
+		if (pilot.state === 'complete') return { message: '표적 전부 격파' };
+		if (pilot.state === 'falling') return { message: '기체 격추 · 추락 중' };
+		if (pilot.state === 'crashed') return { message: '기체 추락' };
+		const missileWait = Math.max(0, pilot.nextMissile - time);
+		const flareWait = Math.max(0, pilot.nextFlare - time);
+		const locked = pilot.lockTarget && pilot.lockTime >= missile.lockTime;
+		const missileText = missileWait > 0 ? `미사일 ${missileWait.toFixed(1)}초` : locked ? '미사일 락온' : '미사일 준비';
+		const flareText = flareWait > 0 ? `플레어 ${flareWait.toFixed(1)}초` : '플레어 준비';
+		const incoming = shots.some((shot) => shot.victim === pilot && shot.kind === 'missile' && shot.guided);
+		const warning = incoming ? '적 미사일 접근'
+			: targets.some((enemy) => enemy.lockVictim === pilot) ? '적 미사일 락온' : undefined;
+		return { altitude: `고도 ${Math.round(pilot.object.position.y)} m`, weapons: `${missileText} · ${flareText}`, warning };
+	}
+
 	function drawHealthBars(context: CanvasRenderingContext2D, camera: THREE.Camera, width: number, height: number) {
-		function draw(object: THREE.Object3D, health: number, maxHealth: number, until: number) {
-			if (until <= hudTime) return;
-			const position = screenPoint(aimPoint.copy(object.position).addScaledVector(worldUp, 4.5), camera);
+		function draw(object: THREE.Object3D, health: number, maxHealth: number, bar?: DamageBar, heightOffset = 4.5) {
+			if (!bar || hudTime - bar.at >= damageBarDuration) return;
+			const position = screenPoint(aimPoint.copy(object.position).addScaledVector(worldUp, heightOffset), camera);
 			if (!position) return;
 			const x = Math.round(width * position.x / 100) - 17;
 			const y = Math.round(height * position.y / 100) - 9;
 			context.fillStyle = '#10232c';
 			context.fillRect(x, y, 34, 8);
+			context.fillStyle = '#fc655d';
+			context.fillRect(x + 2, y + 2, Math.round(30 * trailingHealth(bar, health, hudTime) / maxHealth), 4);
 			context.fillStyle = '#77e46e';
 			context.fillRect(x + 2, y + 2, Math.round(30 * health / maxHealth), 4);
 		}
-		for (const pilot of pilots) {
-			if (pilot.state === 'flying' || pilot.state === 'falling') {
-				draw(pilot.object, pilot.health, playerHealth, pilot.hitBarUntil);
-			}
+		function drawTarget(target: Target) {
+			draw(target.object, target.health, target.maxHealth, target.damageBar, target.patrol === 'air' ? 4.5 : 10);
 		}
-		for (const target of targets) {
-			if (target.patrol === 'air') draw(target.object, target.health, target.maxHealth, target.hitBarUntil);
+		for (const pilot of pilots) draw(pilot.object, pilot.health, playerHealth, pilot.damageBar);
+		for (const target of targets) drawTarget(target);
+		for (const wreck of enemyWrecks) drawTarget(wreck.target);
+	}
+
+	function drawRemoteText(context: CanvasRenderingContext2D, text: FlightText, width: number, height: number) {
+		context.save();
+		context.fillStyle = '#fff4d8';
+		context.font = 'bold 16px system-ui';
+		context.textAlign = 'right';
+		if (text.altitude) context.fillText(text.altitude, width - 12, 25);
+		context.textAlign = 'center';
+		if (text.weapons) context.fillText(text.weapons, width / 2, height - 14);
+		if (text.message) context.fillText(text.message, width / 2, height * 0.36);
+		if (text.warning) {
+			context.fillStyle = '#ff826e';
+			context.fillText(text.warning, width / 2, 44);
 		}
-		for (const { target, falling } of enemyWrecks) {
-			if (falling) draw(target.object, target.health, target.maxHealth, target.hitBarUntil);
-		}
+		context.restore();
 	}
 
 	function renderFlightFrame(pilot: Pilot, renderer: THREE.WebGLRenderer, context: CanvasRenderingContext2D) {
@@ -989,31 +1031,12 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		const height = context.canvas.height * 2;
 		context.drawImage(renderer.domElement, 0, 0, width, height);
 		const inMenu = pilot.state === 'ready' || pilot.state === 'returning';
-		context.save();
-		context.fillStyle = '#fff4d8';
-		context.font = 'bold 16px system-ui';
-		context.textAlign = 'center';
-		if (inMenu) {
-			if (pilot.slot !== 0) context.fillText('호스트의 게임 시작 대기', width / 2, height * 0.36);
-			context.restore();
-			return;
-		}
-
-		const hud = hudFor(pilot);
-		drawNavigation(context, hud, width, height);
-		drawHealthBars(context, pilot.camera, width, height);
-
-		if (pilot.state === 'flying') {
-			context.textAlign = 'right';
-			context.fillStyle = '#fff4d8';
-			context.fillText(`고도 ${hud.altitude} m`, width - 12, 25);
-			context.textAlign = 'center';
-			const missileText = hud.missileWait > 0 ? `미사일 ${hud.missileWait.toFixed(1)}초`
-				: hud.lock === 'locked' ? '미사일 락온' : '미사일 준비';
-			const flareText = hud.flareWait > 0 ? `플레어 ${hud.flareWait.toFixed(1)}초` : '플레어 준비';
-			context.fillText(`${missileText}   ·   ${flareText}`, width / 2, height - 14);
-			context.strokeStyle = '#fff4d8';
+		if (!inMenu) {
+			const hud = hudFor(pilot);
+			drawNavigation(context, hud, width, height);
+			drawHealthBars(context, pilot.camera, width, height);
 			if (hud.aim) {
+				context.strokeStyle = '#fff4d8';
 				context.beginPath();
 				context.arc(width * hud.aim.x / 100, height * hud.aim.y / 100, 9, 0, Math.PI * 2);
 				context.stroke();
@@ -1024,17 +1047,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 				context.strokeStyle = hud.lock === 'locked' ? '#a7faed' : '#ffdb8f';
 				context.strokeRect(x - 11, y - 11, 22, 22);
 			}
-			if (hud.incoming || hud.lockedByEnemy) {
-				context.fillStyle = '#ff826e';
-				context.fillText(hud.incoming ? '적 미사일 접근' : '적 미사일 락온', width / 2, 44);
-			}
-		} else {
-			const message = pilot.state === 'complete' ? '표적 전부 격파'
-				: pilot.state === 'falling' ? '기체 격추 · 추락 중' : '기체 추락';
-			context.fillStyle = '#fff4d8';
-			context.fillText(message, width / 2, height * 0.36);
 		}
-		context.restore();
+		if (pilot.slot !== 0) drawRemoteText(context, textFor(pilot), width, height);
 	}
 
 	function joinPilot(slot: number, controls: () => FlightControls) {
@@ -1122,7 +1136,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			}
 		}
 		if (now - lastReport >= 100) {
-			report({ state: local.state, canStart: !returnFlight && !battleStarted && !targets.length });
+			report({ state: local.state, canStart: !returnFlight && !battleStarted && !targets.length, text: textFor(local) });
 			lastReport = now;
 		}
 		frameId = requestAnimationFrame(frame);
