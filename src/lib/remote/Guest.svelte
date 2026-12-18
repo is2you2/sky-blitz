@@ -15,7 +15,7 @@
 	const active = new Map<string, number>();
 	let buttons = $state(new Set<string>());
 	const actions = [
-		['accelerate', '가속'], ['brake', '감속'], ['fire', '기관총'],
+		['accelerate', '가속'], ['brake', '감속'],
 		['missile', '미사일'], ['flare', '플레어']
 	];
 
@@ -58,11 +58,11 @@
 
 	onMount(() => {
 		const url = new URL(location.href);
-		const input = video ? bindFlightInput(video, () => {}) : undefined;
+		const input = role === 'pc' ? bindFlightInput(() => {}) : undefined;
 		const read = () => input?.read() ?? {
 			...neutral, pitch: -left.y, yaw: -left.x, roll: -roll,
 			throttle: Number(buttons.has('accelerate')) - Number(buttons.has('brake')),
-			fire: buttons.has('fire'), missile: buttons.has('missile'), flare: buttons.has('flare')
+			missile: buttons.has('missile'), flare: buttons.has('flare')
 		};
 		try {
 			session = joinSkyRoom({
@@ -103,10 +103,10 @@
 				onpointerdown={(e) => stick(e, 'left')} onpointermove={(e) => stick(e, 'left')}
 				onpointerup={(e) => stick(e, 'left')} onpointercancel={(e) => stick(e, 'left')}
 				onlostpointercapture={(e) => stick(e, 'left')}>방향</div>
-			<div class="stick" role="group" aria-label="롤 스틱"
+			<div class="stick" role="group" aria-label="급선회 스틱"
 				onpointerdown={(e) => stick(e, 'right')} onpointermove={(e) => stick(e, 'right')}
 				onpointerup={(e) => stick(e, 'right')} onpointercancel={(e) => stick(e, 'right')}
-				onlostpointercapture={(e) => stick(e, 'right')}>롤</div>
+				onlostpointercapture={(e) => stick(e, 'right')}>급선회</div>
 			<div class="actions">
 				{#each actions as [id, label] (id)}
 					<button class:pressed={buttons.has(id)} onpointerdown={(e) => button(e, id)}

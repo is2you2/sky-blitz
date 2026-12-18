@@ -2,7 +2,7 @@ import type { FlightControls } from '../flight/input';
 import { connectEmberModule, type ModuleEvent, type RemoteDescriptor } from './ember-sdk';
 
 export const neutral: FlightControls = {
-	pitch: 0, yaw: 0, roll: 0, throttle: 0, fire: false, missile: false, flare: false, gamepad: false
+	pitch: 0, yaw: 0, roll: 0, throttle: 0, missile: false, flare: false, gamepad: false
 };
 
 const descriptor: RemoteDescriptor = {
@@ -11,10 +11,10 @@ const descriptor: RemoteDescriptor = {
 	controls: [
 		{ id: 'up', label: '기수 올리기' }, { id: 'down', label: '기수 내리기' },
 		{ id: 'left', label: '좌회전' }, { id: 'right', label: '우회전' },
-		{ id: 'x', label: '왼쪽 롤' }, { id: 'y', label: '오른쪽 롤' },
-		{ id: 'leftX', label: '요' }, { id: 'leftY', label: '피치' }, { id: 'rightX', label: '롤' },
+		{ id: 'x', label: '왼쪽 급선회' }, { id: 'y', label: '오른쪽 급선회' },
+		{ id: 'leftX', label: '요' }, { id: 'leftY', label: '피치' }, { id: 'rightX', label: '급선회' },
 		{ id: 'r1', label: '가속' }, { id: 'l1', label: '감속' },
-		{ id: 'r2', label: '기관총' }, { id: 'l2', label: '미사일' }, { id: 'b', label: '플레어' }
+		{ id: 'l2', label: '미사일' }, { id: 'b', label: '플레어' }
 	]
 };
 
@@ -70,7 +70,7 @@ function readInput() {
 				if (data.type !== 'state') return;
 				snapshot = {
 					...neutral, pitch: axis(data.pitch), yaw: axis(data.yaw), roll: axis(data.roll),
-					throttle: axis(data.throttle), fire: data.fire === true, missile: data.missile === true, flare: data.flare === true
+					throttle: axis(data.throttle), missile: data.missile === true, flare: data.flare === true
 				};
 				refreshed = performance.now();
 				return;
@@ -94,7 +94,7 @@ function readInput() {
 				...neutral, pitch: pair('up', 'down') || -(axes.get('leftY') ?? 0),
 				yaw: pair('left', 'right') || -(axes.get('leftX') ?? 0),
 				roll: pair('x', 'y') || -(axes.get('rightX') ?? 0), throttle: pair('r1', 'l1'),
-				fire: down('r2'), missile: down('l2'), flare: down('b')
+				missile: down('l2'), flare: down('b')
 			};
 		}
 	};
@@ -103,7 +103,7 @@ function readInput() {
 function combined(a: FlightControls, b: FlightControls): FlightControls {
 	return {
 		...a, pitch: b.pitch || a.pitch, yaw: b.yaw || a.yaw, roll: b.roll || a.roll,
-		throttle: b.throttle || a.throttle, fire: a.fire || b.fire, missile: a.missile || b.missile, flare: a.flare || b.flare
+		throttle: b.throttle || a.throttle, missile: a.missile || b.missile, flare: a.flare || b.flare
 	};
 }
 

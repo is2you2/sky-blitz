@@ -1,0 +1,335 @@
+# Ember Module API Reference — Remote Play v1
+
+Use this file to build a web application that runs in Ember's Module tab. It covers local controls, anonymous multiplayer, invitations, streaming, input and chat. It assumes no access to the Ember repository.
+
+## Instructions for a coding assistant
+
+Ask what the user wants participants to see and control if it is unclear. Explain the result in the user's language. Deliver runnable files, the folder structure, deployment steps, and a two-device test. Preserve existing single-player behavior when integrating an existing project.
+
+- For an ordinary embedded website, provide an embeddable URL. No SDK is required.
+- For configurable offline controls, connect once and call `describe`. A server connection is optional.
+- For shared play, the module is the host. It runs the application, maintains the authoritative state, renders a canvas and handles input. Ember provides the parent bridge, temporary room, invitation, anonymous signaling and a built-in guest receiver. The host module must implement WebRTC offers, media and input handling. Guests open Ember's invitation URL and do not load the module website.
+- Use the SDK and exact message shapes below. Do not invent REST endpoints, require Ember account credentials, or connect directly to a game site's WebSocket. The module has no general access to Ember files, accounts or databases.
+- If the user only supplied this Markdown, obtain the matching `remote-play-sdk.js` via the SDK download next to this reference in Ember. If you cannot retrieve it, explain where to place that one file. Never substitute a mock SDK for the integration.
+
+## Installation and launch
+
+Copy the JavaScript SDK next to `index.html` and import it as an ES module. The file is also served relative to the Ember app base (for example `/pwa/remote-play-sdk.js` on a bundled server). Bundle a local copy with your project. Serve the directory over HTTPS or loopback. Allow the Ember page to embed the module in an iframe and preserve relative asset paths.
+
+1. Open Ember, connect to a Remote Play v1 server for multiplayer and select Modules.
+2. Enter the deployed module URL. To construct a direct launch link, use the following pattern with the actual app base and module URL.
+3. Create a room from the module. Display the returned invitation for a second device. The launch URL and guest invitation have different purposes.
+
+```js
+const launch = new URL("https://ember.example/pwa/");
+launch.searchParams.set("module", "https://games.example/demo/");
+launch.searchParams.set("server", "https://server.example"); // optional
+console.log(launch.href);
+```
+
+## SDK methods
+
+`import { connectEmberModule } from "./remote-play-sdk.js"`. Call `await connectEmberModule(timeoutMs = 8000)` once per loaded module page. It establishes a dedicated MessagePort with the parent. A standalone tab has no parent bridge. Show local play or an instruction to launch from Ember there.
+
+| Call | Result and purpose |
+| --- | --- |
+| `api.onEvent(handler)` | Returns an unsubscribe function. Register before describe and open. |
+| `api.request("describe", {descriptor})` | Resolves to `{features:{inputSettings:true}}`. Registers local controls and publishes saved mappings. |
+| `api.request("open", {roomId, descriptor})` | Creates a room and returns the host session below. Replaces any existing room. Serialize calls. |
+| `api.request("configuration")` | Resolves to `{iceServers}`. An empty list is valid. |
+| `api.send(peerId, data)` | Posts a JSON-compatible payload. Returns false if disposed. True means posted to the bridge, without delivery confirmation. Host may use `"*"` for common messages. |
+| `api.request("send", {to, data})` | Resolves to the signaling channel's boolean queue result. |
+| `api.chat.open()` | Opens the shared chat input when enabled. |
+| `api.chat.publish(message)` | Displays one record in the host overlay. Forward separately to guests. |
+| `api.request("view:navigate", {url})` | Open an absolute HTTP(S) URL in a fresh Ember module frame. Credentials in URLs are rejected. |
+| `api.request("view:back")` | Return to the previous module in this navigation stack. |
+| `api.request("view:home")` | Return to the initially registered module and clear the stack. |
+| `api.request("view:enter-fullscreen")` | Enters fullscreen from a user gesture. |
+| `api.request("view:fullscreen")` | Toggles fullscreen from a user gesture. |
+| `api.request("view:require-isolation")` | Returns true if Ember is already isolated. Otherwise returns false and requests a same-tab reload unless isolation was already attempted. |
+| `api.request("close")` | Leaves the room, retaining the module session and offline controls. |
+| `api.dispose()` | Closes the port, clears listeners and rejects pending calls. Use on final unload. |
+
+Requests reject on error or timeout (20 seconds for open, 12 seconds otherwise). Report the error and allow retry. On a failed open, close the partial room before retrying. A timeout alone does not cancel parent work.
+
+### Launching games from a portal
+
+Connect the portal once on load. On a game link click, prevent the default navigation when connected and call `api.request("view:navigate", {url: link.href})`. When the portal runs standalone, keep the ordinary link. Direct iframe navigation to a different origin leaves the original frame source in place and can break both gamepad access and the SDK handshake.
+
+Ember retains the registered portal and server selection. Each destination starts a new SDK session. Save before navigation because the old frame, room and port are destroyed. Do not depend on the old page receiving the response during unload. A request to the current URL or a return without history yields false. Back and home reload the destination from its URL. The stack is in memory.
+
+## Descriptor and room result
+
+```ts
+type RemoteDescriptor = {
+  version: 1;
+  id: string;                       // stable nonempty app ID for saved bindings
+  title: string;
+  controls: {id: string; label: string; binding?: string}[]; // at most 32
+  layout?: "buttons" | "classic" | "dual-stick";
+  inputSettings?: boolean;
+  chat?: boolean;
+  display?: {
+    mode: "fixed" | "adaptive";
+    scaling?: "fit" | "integer";
+    pixelated?: boolean;
+  };
+};
+
+type HostRoom = {
+  type: "rp:joined";
+  roomId: string;                   // exactly 12 lowercase hexadecimal characters
+  hostId: string;
+  peerId: string;
+  role: "host";
+  playerNumber: number;             // host is 1
+  name?: string;
+  descriptor: RemoteDescriptor;
+  features: {chat: boolean; inputSettings: boolean};
+  context: {version: 1; serverOrigin: string; signalingPath: string};
+  rtcConfiguration: {iceServers: RTCIceServer[]};
+  joinUrls: string[];
+};
+```
+
+Use a new random room ID for each room. Show `room.joinUrls[0]` unchanged as a link or encode that exact string into a QR code. Keep credentials out of the descriptor and URL. The descriptor is distributed to participants. The invitation may use a different public address than `context.serverOrigin`.
+
+## Runnable example
+
+Save this as `index.html` next to `remote-play-sdk.js`. This video-only example shares one scene with all guests. The host clicks the canvas and guests press A to change its color. It deliberately keeps chat and host keyboard mappings out of the example. Add those using the sections below.
+
+```html
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shared colors</title>
+<canvas width="640" height="360" style="width:100%;max-width:640px;display:block"></canvas>
+<button id="start" disabled>Invite</button>
+<button id="end" disabled>Close room</button>
+<input id="invite" readonly aria-label="Guest link" placeholder="Copy guest link">
+<output></output>
+<script type="module">
+import { connectEmberModule } from "./remote-play-sdk.js";
+const canvas = document.querySelector("canvas");
+const ctx = canvas.getContext("2d");
+const start = document.querySelector("#start");
+const end = document.querySelector("#end");
+const invite = document.querySelector("#invite");
+const status = document.querySelector("output");
+const descriptor = {
+  version: 1, id: "shared-colors", title: "Shared colors",
+  controls: [{id: "a", label: "Change color"}],
+  display: {mode: "fixed", scaling: "fit", pixelated: false}
+};
+let hue = 210;
+function paint() {
+  ctx.fillStyle = "hsl(" + hue + " 65% 38%)";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "white";
+  ctx.font = "28px sans-serif";
+  ctx.fillText("Press A to change color", 130, 180);
+}
+function changeColor() { hue = (hue + 55) % 360; paint(); }
+canvas.onclick = changeColor;
+paint();
+
+let api, room, stream, timer, serial = 0;
+const peers = new Map();
+const waiting = new Set();
+function remove(id) {
+  waiting.delete(id);
+  const p = peers.get(id);
+  peers.delete(id);
+  p?.pc.close();
+}
+function cleanup() {
+  for (const id of peers.keys()) remove(id);
+  waiting.clear();
+  clearInterval(timer);
+  stream?.getTracks().forEach(t => t.stop());
+  stream = room = undefined;
+  invite.value = "";
+  end.disabled = true;
+}
+async function closeRoom() {
+  cleanup();
+  try { await api.request("close"); }
+  catch (err) { status.value = err.message; }
+  finally { start.disabled = false; }
+}
+function add(id) {
+  if (!room) { waiting.add(id); return; }
+  if (peers.has(id)) return;
+  const used = new Set(Array.from(peers.values(), p => p.slot));
+  let slot = 1;
+  while (used.has(slot)) slot++;
+  const pc = new RTCPeerConnection(room.rtcConfiguration);
+  const generation = ++serial;
+  const p = {pc, generation, slot, ice: [], queue: Promise.resolve()};
+  peers.set(id, p);
+  const signal = signal => {
+    if (peers.get(id) === p) api.send(id, {type:"signal", generation, signal});
+  };
+  api.send(id, {type:"joined", playerId:slot, generation,
+    rtcConfiguration:room.rtcConfiguration});
+  pc.onicecandidate = e => {
+    if (e.candidate) signal({type:"ice", candidate:e.candidate.toJSON()});
+  };
+  pc.addTransceiver(stream.getVideoTracks()[0], {direction:"sendonly", streams:[stream]});
+  const input = pc.createDataChannel("input", {ordered:false, maxRetransmits:0});
+  input.onmessage = e => {
+    let m;
+    try { m = JSON.parse(e.data); } catch { return; }
+    if (peers.get(id) === p && m?.type === "press" && m.button === "a") changeColor();
+  };
+  p.offer = async () => {
+    await pc.setLocalDescription(await pc.createOffer());
+    signal({type:"offer", sdp:pc.localDescription.sdp});
+  };
+  p.fail = err => {
+    if (peers.get(id) !== p) return;
+    status.value = err.message;
+    remove(id);
+  };
+  p.queue = p.offer().catch(p.fail);
+}
+function receive(e) {
+  if (e.type === "rp:peer-left") remove(e.peerId);
+  if (e.type === "rp:closed") { cleanup(); start.disabled = false; }
+  if (e.type === "rp:error") status.value = e.message;
+  if (e.type === "configuration" && room) {
+    room.rtcConfiguration = e.rtcConfiguration;
+    for (const [id,p] of peers) {
+      p.queue = p.queue.then(async () => {
+        if (peers.get(id) !== p) return;
+        p.pc.setConfiguration(e.rtcConfiguration);
+        api.send(id, {type:"rtc-settings", rtcConfiguration:e.rtcConfiguration});
+        p.pc.restartIce();
+        if (p.pc.signalingState === "stable") await p.offer();
+      }).catch(p.fail);
+    }
+  }
+  if (e.type !== "rp:data") return;
+  const m = e.data;
+  if (m?.type === "join") { add(e.from); return; }
+  const p = peers.get(e.from);
+  if (!p || m?.type !== "signal" || m.generation !== p.generation) return;
+  p.queue = p.queue.then(async () => {
+    const s = m.signal;
+    if (s?.type === "answer") {
+      await p.pc.setRemoteDescription({type:"answer", sdp:s.sdp});
+      for (const candidate of p.ice.splice(0)) await p.pc.addIceCandidate(candidate);
+    } else if (s?.type === "ice" && s.candidate) {
+      if (p.pc.remoteDescription) await p.pc.addIceCandidate(s.candidate);
+      else p.ice.push(s.candidate);
+    }
+  }).catch(p.fail);
+}
+end.onclick = closeRoom;
+start.onclick = async () => {
+  start.disabled = true;
+  status.value = "";
+  try {
+    const roomId = Array.from(crypto.getRandomValues(new Uint8Array(6)),
+      b => b.toString(16).padStart(2, "0")).join("");
+    stream = canvas.captureStream(30);
+    timer = setInterval(paint, 100); // keep a static lobby visible to late joiners
+    room = await api.request("open", {roomId, descriptor});
+    invite.value = room.joinUrls[0];
+    end.disabled = false;
+    for (const id of waiting) add(id);
+    waiting.clear();
+  } catch (err) { status.value = err.message; await closeRoom(); }
+};
+try {
+  api = await connectEmberModule();
+  api.onEvent(receive);
+  await api.request("describe", {descriptor});
+  start.disabled = false;
+} catch (err) { status.value = err.message; }
+window.addEventListener("pagehide", e => {
+  if (!e.persisted) { cleanup(); api?.dispose(); }
+});
+</script>
+</html>
+```
+
+## Event reference
+
+Read `event.type` in the SDK callback. A server event and its nested application message are different layers.
+
+| Event | Fields and handling |
+| --- | --- |
+| `rp:joined` | Server registration. Use the resolved open result for the full bridge context. |
+| `rp:peer-joined` | `peerId`. Wait for the receiver's nested join before offering media. |
+| `rp:peer-left` | `peerId`. Release the slot, held controls and peer connection once. |
+| `rp:participant-joined`, `rp:participant-left`, `rp:participant-name` | `peerId, role, playerNumber, name?`. Roster updates may include self. Missing name on a profile update clears the old name. |
+| `rp:data` | `from` is the sending peer ID. Read `data.type` for the receiver message. |
+| `rp:error` | `message` such as `room-exists`, `room-full` or `invalid-descriptor`. |
+| `rp:closed` | Optional `reason`. Release all room resources even if a departure was already handled. |
+| `configuration` | `rtcConfiguration`. Update peers, forward settings and negotiate an ICE restart. |
+| `input-configuration` | `config` contains `keys, pads, axes, padIndex`. |
+| `input-settings`, `chat-focus` | `open` boolean. Release held local actions and suppress new ones while either overlay is open. |
+| `chat-send` | Host text submission with `text` and optional `name`. |
+
+## Receiver and media protocol
+
+1. The receiver sends `{type:"join", viewport?:{width,height,pixelRatio}}`. Use the outer `event.from` to identify the guest. Queue early joins until open resolves. Give each peer a separate RTCPeerConnection and a fresh generation. Keep slot zero for the host.
+2. Send `{type:"joined", playerId, generation, rtcConfiguration}` before offering. The receiver labels the slot as P followed by playerId + 1. Server playerNumber is one-based and independent of the game slot.
+3. Send `{type:"signal",generation,signal:{type:"offer",sdp}}`. Accept nested `{type:"answer",sdp}` and exchange `{type:"ice",candidate}` under the same envelope. The receiver also sends `to:0` inside its envelope. Reject stale generations. Queue early ICE until remote description is set. Serialize renegotiations and defer an ICE restart received during an outstanding offer until stable.
+4. Attach video and optional audio before the offer. For sound, connect the game's master mix to an AudioContext MediaStreamDestination and add its audio track to each connection. Keep local playback connected separately. A canvas captures pixels only. Do not request a guest microphone or camera. Paint the lobby before waiting for readiness.
+5. Create an input data channel with `{ordered:false,maxRetransmits:0}`. Parse JSON strings, validate controls, and track held state per peer and source. Expect `{type:"press",button,source}`, `{type:"release",button,source}`, `{type:"releaseAll"}` or `{type:"axis",axis,value,source}`. Clamp axes to [-1,1]. Clear held state on disconnect. Use a separate confirmation mechanism for actions requiring reliable delivery.
+6. Signaling metadata arrives as `{type:"remote-control",control:{type,...}}`. Recognize `viewer-ready`, `language {language}`, `viewport {width,height,pixelRatio}` and `pointer {x,y}` normalized to the displayed picture. Readiness requires user entry, a decoded frame, a connected peer and an open data channel. A host may end a guest session with `{type:"room-closed",reason}` or `{type:"error",message}`.
+
+Use `{type:"rtc-settings",rtcConfiguration}` to update receiver ICE. Honor an empty ICE list. Never send media over the signaling socket. Close individual peers on departure and stop shared tracks only when the whole room ends.
+
+## Controls and display
+
+Declare only supported control IDs. Buttons are `up down left right a b x y l1 r1 l2 r2 start select l3 r3`. Axes are `leftX leftY rightX rightY`. Optional `binding` overrides the button string sent by guests. For example, `{id:"a",label:"Jump",binding:"jump"}` emits button `jump` while the local key map still uses `a`.
+
+For host bindings set `inputSettings:true`. Subscribe before describe. Map control IDs to KeyboardEvent.code via config.keys, gamepad buttons via config.pads and axes via config.axes. A padIndex of -1 accepts all pads. Ember saves mappings per descriptor ID. The game applies them to local actions. Release input on blur, visibility changes, settings and chat focus. Leave remote players active. Respect handled keyboard events.
+
+- Fixed mode fits the native video raster with optional integer scaling. Use it for retro games and fixed canvases. No guest viewport is required.
+- Adaptive mode is the default. Accept viewport changes and cap the transmitted raster. Ember's receiver budget is 640×360 landscape or 360×640 portrait. Pixelated scaling defaults to true. For different simultaneous guest views, render separate canvases.
+- The guest initially sees a preview with settings. Enter game starts audio and requests fullscreen. Right-click entry skips fullscreen. Changing Ember tabs preserves the connection but pauses guest audio and releases inputs.
+
+## Chat and names
+
+Enable `descriptor.chat = true`. Ember draws chat over the video. Use `api.chat.open()` to request input. The host receives local `chat-send` events and guest `rp:data` messages containing `{type:"chat",text,name?}`. Validate and rate-limit submissions. Derive the sender slot from the connection. Publish exactly once to the host and relay to guests.
+
+```js
+async function publishChat(api, slot, text, name) {
+  if (typeof text !== "string" || !text.trim()) return;
+  const record = {from: slot, text: text.trim().slice(0, 1000),
+    timestamp: new Date().toISOString(), ...(name ? {name} : {})};
+  await api.chat.publish(record);
+  api.send("*", {type:"chat", ...record});
+}
+```
+
+The low-level requests are `chat:open` and `chat:publish` with `{message:record}`. Use an integer from 0 to 31, 1–1000 characters of text and an ISO timestamp. Names are optional display labels, never identities. Ember already handles participation notices and profile changes. Avoid duplicate join and departure messages. Keep the same slot for a given participant throughout its connection.
+
+## Server selection and limits
+
+The parent checks an explicit module server first, then online non-draft registered servers in order, the local runtime and the parent origin. Discovery uses `GET /api/remote-play` and expects `{"version":1,"signalingPath":"/remote-play"}`. Ember opens a dedicated anonymous WebSocket at that path. ICE settings are separate from discovery. Server changes do not migrate an open room.
+
+The invitation uses Ember's configured page base, the server's advertised external address when configured and LAN discovery where applicable. Check the guest can reach both the page and server. Use HTTPS for remote deployments. Loopback addresses on a phone point to the phone itself.
+
+The server accepts up to 128 rooms, 16 connections per room including the host, 64 KiB per JSON packet and 240 messages per socket per five seconds. Join within ten seconds. Host departure destroys the room. A returning guest has a new peer ID. Treat all IDs as temporary. Guests communicate through the host.
+
+## Optional shared memory
+
+For SharedArrayBuffer applications, verify `crossOriginIsolated` before starting WASM. Use HTTPS or loopback. The Ember top-level query `emberIsolation=1` requests isolation. A compatible module can use `emberIsolation=required` on its own URL. For a static host, a module service worker can supply compatible headers before calling `view:require-isolation`. Save work first. The same tab reloads with the module URL and selected server. Do not retry automatically.
+
+The optional module query `emberIsolation=credentialless` uses ephemeral storage. Avoid it for persistent saves. Guests receiving only streamed video need no shared memory.
+
+## Verification and troubleshooting
+
+- Test offline controls before opening a room. A standalone tab should still explain how to launch the module. If the bridge times out, check iframe embedding, asset paths and compatible SDK versions.
+- Test invite creation, late join and simultaneous guests. If discovery fails, verify the selected server's version endpoint from the parent browser. Avoid guessing a server from the module origin.
+- If guests join but see no video, inspect offer and answer order, generation, ICE state, outgoing video frames and the guest's first decoded frame. Confirm a lobby is being painted and the input channel is open before waiting for viewer-ready.
+- Test a held input during chat, tab changes, departure and reconnect. Verify that all controls release, the room can close and reopen, and no duplicate notices appear.
+- Test portrait and landscape on real devices. If audio is silent, check the audio sender, the host AudioContext and the guest's entry gesture.
+
+For Ember maintainers, the canonical SDK source is `src/lib/services/remote-play-sdk.ts`. The bridge lives in `src/lib/services/remote-play-bridge.ts`, the receiver in `src/lib/services/remote-receiver.ts`, and the room service in `server/remote-play.ts`. Run `npm run build:remote-play` to generate the SDK, compile the server and copy the client into `server/build`. Run `node index.js` from the server directory. Rebuild packaged executables separately. Run `npm run test:remote-play` for the protocol tests.
