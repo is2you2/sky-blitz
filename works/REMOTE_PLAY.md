@@ -7,7 +7,8 @@ Use this file to build a web application that runs in Ember's Module tab. It cov
 Ask what the user wants participants to see and control if it is unclear. Explain the result in the user's language. Deliver runnable files, the folder structure, deployment steps, and a two-device test. Preserve existing single-player behavior when integrating an existing project.
 
 - For an ordinary embedded website, provide an embeddable URL. No SDK is required.
-- For configurable offline controls, connect once and call `describe`. A server connection is optional.
+- In Ember, use its keyboard and gamepad mappings for both solo and shared play. Subscribe before `describe`, use a stable game ID, read `api.input.get()` and apply every `input-configuration` update. Use `api.input.open()` for the game's controls button. Never hard-code physical keys or pad indices, run a second mapping UI, or process the same action with a standalone handler. Keep standalone controls for standalone launches.
+- Give every declared action a short, player-facing `descriptor.controls[].label`. Follow **Writing input settings labels** below.
 - For shared play, the module is the host. It runs the application, maintains the authoritative state, renders a canvas and handles input. Ember provides the parent bridge, temporary room, invitation, anonymous signaling and a built-in guest receiver. The host module must implement WebRTC offers, media and input handling. Guests open Ember's invitation URL and do not load the module website.
 - Use the SDK and exact message shapes below. Do not invent REST endpoints, require Ember account credentials, or connect directly to a game site's WebSocket. The module has no general access to Ember files, accounts or databases.
 - If the user only supplied this Markdown, obtain the matching `remote-play-sdk.js` via the SDK download next to this reference in Ember. If you cannot retrieve it, explain where to place that one file. Never substitute a mock SDK for the integration.
@@ -39,6 +40,8 @@ console.log(launch.href);
 | `api.request("configuration")` | Resolves to `{iceServers}`. An empty list is valid. |
 | `api.send(peerId, data)` | Posts a JSON-compatible payload. Returns false if disposed. True means posted to the bridge, without delivery confirmation. Host may use `"*"` for common messages. |
 | `api.request("send", {to, data})` | Resolves to the signaling channel's boolean queue result. |
+| `await api.input.get()` | Returns `{buttons: string[], axes: string[], config: {keys, pads, axes, padIndex}}` for the host. Equivalent to `api.request("input:get")`. |
+| `await api.input.open()` | Opens Ember's host input settings and resolves to true immediately upon opening. Equivalent to `api.request("input:open")`. Listen for `input-settings` to detect closing. |
 | `api.chat.open()` | Opens the shared chat input when enabled. |
 | `api.chat.publish(message)` | Displays one record in the host overlay. Forward separately to guests. |
 | `api.request("view:navigate", {url})` | Open an absolute HTTP(S) URL in a fresh Ember module frame. Credentials in URLs are rejected. |
@@ -96,7 +99,7 @@ Use a new random room ID for each room. Show `room.joinUrls[0]` unchanged as a l
 
 ## Runnable example
 
-Save this as `index.html` next to `remote-play-sdk.js`. This video-only example shares one scene with all guests. The host clicks the canvas and guests press A to change its color. It deliberately keeps chat and host keyboard mappings out of the example. Add those using the sections below.
+Save this as `index.html` next to `remote-play-sdk.js`. This video-only example shares one scene with all guests. The host can click the canvas or use the current keyboard or gamepad mapping for action A. Guests use their own A mapping. Try changing the host mapping via Controls before inviting anyone.
 
 ```html
 <!doctype html>
@@ -104,7 +107,9 @@ Save this as `index.html` next to `remote-play-sdk.js`. This video-only example 
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Shared colors</title>
-<canvas width="640" height="360" style="width:100%;max-width:640px;display:block"></canvas>
+<canvas tabindex="0" width="640" height="360" style="width:100%;max-width:640px;display:block"></canvas>
+<button id="controls" disabled>Controls</button>
+<span id="hint"></span>
 <button id="start" disabled>Invite</button>
 <button id="end" disabled>Close room</button>
 <input id="invite" readonly aria-label="Guest link" placeholder="Copy guest link">
@@ -113,12 +118,15 @@ Save this as `index.html` next to `remote-play-sdk.js`. This video-only example 
 import { connectEmberModule } from "./remote-play-sdk.js";
 const canvas = document.querySelector("canvas");
 const ctx = canvas.getContext("2d");
+const controls = document.querySelector("#controls");
+const hint = document.querySelector("#hint");
 const start = document.querySelector("#start");
 const end = document.querySelector("#end");
 const invite = document.querySelector("#invite");
 const status = document.querySelector("output");
 const descriptor = {
   version: 1, id: "shared-colors", title: "Shared colors",
+  inputSettings: true,
   controls: [{id: "a", label: "Change color"}],
   display: {mode: "fixed", scaling: "fit", pixelated: false}
 };
@@ -194,7 +202,47 @@ function add(id) {
   };
   p.queue = p.offer().catch(p.fail);
 }
+// Only "a" is a game decision. Physical controls come from Ember.
+let config, settingsOpen = false, chatOpen = false;
+let heldPads = new Set();
+function localEnabled() {
+  return config && !settingsOpen && !chatOpen && document.hasFocus() && !document.hidden;
+}
+function applyConfig(next) {
+  config = next;
+  hint.textContent = "A · " + config.keys.a + " / Pad " + config.pads.a;
+}
+controls.onclick = async () => {
+  try { await api.input.open(); }
+  catch (err) { status.value = err.message; }
+};
+window.addEventListener("keydown", e => {
+  if (!localEnabled() || e.defaultPrevented || e.isComposing || e.code !== config.keys.a) return;
+  if (e.target.closest?.("input, textarea, select, button, [contenteditable]")) return;
+  e.preventDefault();
+  if (!e.repeat) changeColor();
+});
+function pollPads() {
+  requestAnimationFrame(pollPads);
+  if (!config) return;
+  let pads;
+  try { pads = navigator.getGamepads?.() ?? []; } catch { return; }
+  const down = new Set();
+  for (const pad of pads) {
+    if (!pad || (config.padIndex !== -1 && pad.index !== config.padIndex)) continue;
+    if (!pad.buttons[config.pads.a]?.pressed) continue;
+    down.add(pad.index);
+    if (localEnabled() && !heldPads.has(pad.index)) changeColor();
+  }
+  heldPads = down;
+}
 function receive(e) {
+  if (e.type === "input-configuration") applyConfig(e.config);
+  if (e.type === "input-settings") {
+    settingsOpen = e.open;
+    if (!settingsOpen) canvas.focus({preventScroll:true});
+  }
+  if (e.type === "chat-focus") chatOpen = e.open;
   if (e.type === "rp:peer-left") remove(e.peerId);
   if (e.type === "rp:closed") { cleanup(); start.disabled = false; }
   if (e.type === "rp:error") status.value = e.message;
@@ -246,6 +294,11 @@ try {
   api = await connectEmberModule();
   api.onEvent(receive);
   await api.request("describe", {descriptor});
+  const input = await api.input.get();
+  if (!input.buttons.includes("a")) throw Error("Action A unavailable");
+  applyConfig(input.config);
+  controls.disabled = false;
+  pollPads();
   start.disabled = false;
 } catch (err) { status.value = err.message; }
 window.addEventListener("pagehide", e => {
@@ -286,7 +339,56 @@ Use `{type:"rtc-settings",rtcConfiguration}` to update receiver ICE. Honor an em
 
 ## Controls and display
 
+Call `api.input.get()` to discover all supported IDs, including controls the game has not declared. Before `describe`, the local defaults are scoped to the module URL. Call it again after `describe` for the saved game-specific mapping. The following defaults are for reference only. Always render hints and read physical inputs from the latest config.
+
+| Action ID | Default keyboard code | Default gamepad |
+| --- | --- | --- |
+| `up` | `ArrowUp` | Button 12 |
+| `down` | `ArrowDown` | Button 13 |
+| `left` | `ArrowLeft` | Button 14 |
+| `right` | `ArrowRight` | Button 15 |
+| `a` | `KeyZ` | Button 0 |
+| `b` | `KeyX` | Button 1 |
+| `x` | `KeyC` | Button 2 |
+| `y` | `KeyV` | Button 3 |
+| `l1` | `KeyQ` | Button 4 |
+| `r1` | `KeyE` | Button 5 |
+| `l2` | `Digit1` | Button 6 |
+| `r2` | `Digit3` | Button 7 |
+| `start` | `Space` | Button 9 |
+| `select` | `ShiftRight` | Button 8 |
+| `l3` | `KeyF` | Button 10 |
+| `r3` | `KeyG` | Button 11 |
+| `leftX` | — | Axis 0 |
+| `leftY` | — | Axis 1 |
+| `rightX` | — | Axis 2 |
+| `rightY` | — | Axis 3 |
+
 Declare only supported control IDs. Buttons are `up down left right a b x y l1 r1 l2 r2 start select l3 r3`. Axes are `leftX leftY rightX rightY`. Optional `binding` overrides the button string sent by guests. For example, `{id:"a",label:"Jump",binding:"jump"}` emits button `jump` while the local key map still uses `a`.
+
+### Writing input settings labels
+
+Use **Controls** for the in-game button and **Customize your keyboard and gamepad buttons.** for its hint. Call `api.input.open()` when clicked.
+
+Ember uses `descriptor.title` as the settings heading. Each row shows the uppercase control ID and its `label` alongside the current key and pad assignment. For example, `{id:"a", label:"Jump"}` appears as **A · Jump**. Name the action so the label stays correct after remapping.
+
+| Control ID | Suggested `label` | Settings row |
+| --- | --- | --- |
+| `left` | Move left | LEFT · Move left |
+| `a` | Jump | A · Jump |
+| `b` | Attack / Confirm | B · Attack / Confirm |
+| `r1` | Hold to aim | R1 · Hold to aim |
+| `leftX` | Move horizontally | LEFTX · Move horizontally |
+| `leftY` | Move vertically | LEFTY · Move vertically |
+| `start` | Pause | START · Pause |
+
+- For a button shared between gameplay and menus, list both roles in that order, as in `Attack / Confirm`. For timing-dependent actions, use `Fire / Charge` and explain **Tap to fire. Hold to charge.** in the game help.
+- Guests may see the same text on touch buttons. Keep labels short. Avoid repeating IDs, physical keys or internal names such as `Button A`, `Press KeyZ to jump` or `player_jump`. Supply localized strings from the game. Ember displays them as supplied.
+- Declare each used ID once. Undeclared controls appear disabled in settings. Use IDs and optional `binding` values for input logic. Keep `label` for display.
+
+### Applying the current input configuration
+
+The game chooses actions such as jump and pause. Ember chooses the physical inputs. For example, use `event.code === config.keys.a`, `pad.buttons[config.pads.a]?.pressed` and `pad.axes[config.axes.leftX]`. Use `input.axes` for supported axis IDs and `input.config.axes` for physical indices. Gamepad indices are zero-based. Ignore unavailable devices and handle denied Gamepad API access. These calls work offline via the module bridge. They open settings on the host only. Guests change mappings in their own receiver. Process guest logical actions directly without remapping them through the host keyboard.
 
 For host bindings set `inputSettings:true`. Subscribe before describe. Map control IDs to KeyboardEvent.code via config.keys, gamepad buttons via config.pads and axes via config.axes. A padIndex of -1 accepts all pads. Ember saves mappings per descriptor ID. The game applies them to local actions. Release input on blur, visibility changes, settings and chat focus. Leave remote players active. Respect handled keyboard events.
 

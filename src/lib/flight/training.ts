@@ -2,10 +2,11 @@ import { damageBarDuration, recordDamage, trailingHealth, type DamageBar } from 
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { bindFlightInput, type FlightControls } from './input';
-import { flare, gun, missile, slewDirection } from './weapons';
-import { rasterWidth, rasterHeight } from './display';
+import { flare, gun, missile, slewDirection, torpedo } from './weapons';
+import { fitFlightRaster, rasterWidth, rasterHeight } from './display';
 import { createWreckage } from './wreckage';
 import { createWaterEffects } from './water-effects';
+import { createWaterSurface } from './water-surface';
 import { createMissileSmoke } from './missile-smoke';
 import { createTerrain } from './terrain';
 import { createFighterManeuver } from './fighter-ai';
@@ -40,10 +41,13 @@ type Target = {
 	weapon: 'gun' | 'missile' | 'none';
 	aim: THREE.Vector3;
 	nextAttack: number;
+	nextAirMissile?: number;
+	nextFlare: number;
+	flareUntil: number;
 	maneuver?: ReturnType<typeof createFighterManeuver>;
 	turret?: ReturnType<typeof createTurret>;
 	attackPass: boolean;
-	lockVictim?: Pilot;
+	lockVictim?: Aircraft;
 	lockSince: number;
 };
 type EnemyWreck = {
@@ -56,22 +60,21 @@ type Shot = {
 	mesh: THREE.Mesh;
 	direction: THREE.Vector3;
 	life: number;
-	kind: 'gun' | 'missile' | 'flare';
+	kind: 'gun' | 'missile' | 'flare' | 'torpedo';
 	enemy: boolean;
 	target?: Target;
-	victim?: Pilot;
+	victim?: Aircraft;
 	guided?: boolean;
 	smokeDelay: number;
 };
 export type FlightStatus = {
-	state: 'ready' | 'returning' | 'flying' | 'complete' | 'falling' | 'crashed';
+	state: 'ready' | 'returning' | 'flying' | 'complete' | 'falling' | 'crashed' | 'spectating';
 	canStart: boolean;
 	text: FlightText;
 };
 
 type FlightText = {
 	altitude?: string;
-	weapons?: string;
 	warning?: string;
 	message?: string;
 };
@@ -82,17 +85,32 @@ type FlightHud = {
 	marker?: ScreenPoint;
 	radar: Radar;
 	edges: EdgeMarker[];
+	allies: number;
 };
 
+type Aircraft = ReturnType<typeof createAircraft>;
+
+function createAircraft() {
+	return {
+		object: new THREE.Group(), airframe: new THREE.Group(), wreckage: createWreckage(),
+		fallVelocity: new THREE.Vector3(), direction: new THREE.Vector3(0, 0, -1),
+		state: 'ready' as Exclude<FlightStatus['state'], 'spectating'>, speed: cruiseSpeed, health: playerHealth,
+		damageBar: undefined as DamageBar | undefined, cooldown: 0, lockTarget: undefined as Target | undefined,
+		lockTime: 0, missiles: missile.capacity, nextMissile: 0, torpedoes: torpedo.capacity, nextTorpedo: 0,
+		nextFlare: 0, flareUntil: 0, missileFired: false, torpedoFired: false, flareFired: false,
+		wingLane: 0, wingBreakUntil: 0, wingDeparture: new THREE.Vector3()
+	};
+}
+
 type Pilot = ReturnType<typeof createPilot>;
+
 function createPilot(slot: number, controls?: () => FlightControls) {
 	return {
-		slot, controls, object: new THREE.Group(), airframe: new THREE.Group(), camera: new THREE.PerspectiveCamera(38, 1, 0.3, 550),
-		cameraHeading: 0, wreckage: createWreckage(), returnFrom: new THREE.Vector3(), returnView: undefined as THREE.Vector3 | undefined, fallVelocity: new THREE.Vector3(),
-		direction: new THREE.Vector3(0, 0, -1), state: 'ready' as FlightStatus['state'],
-		speed: cruiseSpeed, health: playerHealth, damageBar: undefined as DamageBar | undefined, cooldown: 0, lockTarget: undefined as Target | undefined,
-		lockTime: 0, nextMissile: 0, nextFlare: 0, flareUntil: 0,
-		missileFired: false, flareFired: false,
+		slot, controls, craft: createAircraft(), camera: new THREE.PerspectiveCamera(38, 1, 0.3, 550),
+		cameraHeading: 0, returnFrom: new THREE.Vector3(), returnView: undefined as THREE.Vector3 | undefined,
+		spectating: undefined as Aircraft | undefined,
+		handoffAt: undefined as number | undefined, handoffNoticeUntil: 0,
+		nextLowAltitudeTone: 0,
 		output: undefined as { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D; stream: MediaStream } | undefined
 	};
 }
@@ -103,11 +121,15 @@ const localRight = new THREE.Vector3(1, 0, 0);
 const pitchRate = 1.15;
 const quickTurnRate = 2.1;
 const maxBank = Math.PI / 4;
+const formationOffsets = [-44, -22, 22, 44];
 const playerHealth = 100;
 const cruiseSpeed = 65;
 const fighterSpeedRatio = 0.8;
 const carrierLaunchInterval = 12;
-const carrierFighterLimit = 2;
+const carrierFighterLimit = 3;
+const reserveDamageScale = 1 / 250;
+const lowAltitudeThreshold = 50;
+const lowAltitudeInterval = 0.45;
 const enemyHealth: Record<Exclude<Model, 'player'>, number> = {
 	fighter: 100, gatling: 130, missile: 130, cruiser: 180, aegis: 200, carrier: 260
 };
@@ -118,6 +140,8 @@ const returnSpeed = 188;
 const radarRange = 750;
 const cameraOffset = new THREE.Vector3(0, 120, 100);
 const cameraView = new THREE.Vector3(0, -135, -145);
+const cameraTrackingDistance = 145;
+const cameraTrackingLimit = 205;
 export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model) => string, skyUrl: string, report: (status: FlightStatus) => void, fail: (error: unknown) => void) {
 	const localOutput = canvas.getContext('2d');
 	if (!localOutput) throw Error('전투 출력 캔버스를 열 수 없습니다.');
@@ -137,7 +161,14 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	const local = createPilot(0);
 	const { camera } = local;
 	const pilots = new Set([local]);
-	const audio = createFlightAudio(local.object.position);
+	const aircraft = new Set([local.craft]);
+	const reserves = new Set<Aircraft>();
+	const retired = new Set<Aircraft>();
+	const audio = createFlightAudio(local.craft.object.position);
+	const wingAim = new THREE.Vector3();
+	const wingRotation = new THREE.Quaternion();
+	const threatLine = new THREE.Line3();
+	const threatPoint = new THREE.Vector3();
 	let remoteRenderer: THREE.WebGLRenderer | undefined;
 	let nextRemoteFrame = 0;
 	let localAssist: (() => FlightControls) | undefined;
@@ -153,14 +184,10 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	const missileSmoke = createMissileSmoke(scene);
 	const damagedAircraft = new Map<THREE.Object3D, { remaining: number; delay: number }>();
 	const smokeDirection = new THREE.Vector3();
-	const water = new THREE.Mesh(
-		new THREE.PlaneGeometry(4800, 4800),
-		new THREE.MeshStandardMaterial({ color: 0x39798a, roughness: 0.88 })
-	);
-	water.rotation.x = -Math.PI / 2;
-	scene.add(terrain.group, water);
+	const water = createWaterSurface();
+	scene.add(terrain.group, water.mesh);
 
-	scene.add(local.object);
+	scene.add(local.craft.object);
 	const targetGroup = new THREE.Group();
 	scene.add(targetGroup);
 	const templates = new Map<Model, THREE.Object3D>();
@@ -177,6 +204,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	const missileGeometry = new THREE.ConeGeometry(0.37, 3.8, 5).rotateX(-Math.PI / 2);
 	const missileMaterial = new THREE.MeshBasicMaterial({ color: 0x8ce7ff });
 	const enemyMissileMaterial = new THREE.MeshBasicMaterial({ color: 0xff6047 });
+	const torpedoGeometry = new THREE.CapsuleGeometry(0.65, 4, 3, 6).rotateX(-Math.PI / 2);
+	const torpedoMaterial = new THREE.MeshBasicMaterial({ color: 0x7ee4c1 });
 	const flareGeometry = new THREE.SphereGeometry(0.68, 7, 5);
 	const flareMaterial = new THREE.MeshBasicMaterial({ color: 0xffd391 });
 	const desired = new THREE.Vector3();
@@ -185,6 +214,10 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	const cameraGoal = new THREE.Vector3();
 	const patrolOffset = new THREE.Vector3();
 	const cameraLook = new THREE.Vector3();
+	const cameraForward = new THREE.Vector3();
+	const cameraRight = new THREE.Vector3();
+	const cameraUp = new THREE.Vector3();
+	const cameraContact = new THREE.Vector3();
 	const aimPoint = new THREE.Vector3();
 	const viewPoint = new THREE.Vector3();
 	const segment = new THREE.Line3();
@@ -225,23 +258,86 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			nextLaunch: kind === 'carrier' ? time + 8 : undefined,
 			patrolAngle: 0, patrolSpeed: patrol === 'air' ? cruiseSpeed * fighterSpeedRatio : 2.88,
 			weapon, aim: forward.clone().applyAxisAngle(worldUp, heading), velocity: new THREE.Vector3(),
-			nextAttack: 0.8, health, maxHealth: health, damageBar: undefined,
+			nextAttack: 0.8, nextAirMissile: carrier ? time : undefined, nextFlare: time, flareUntil: 0,
+			health, maxHealth: health, damageBar: undefined,
 			maneuver: patrol === 'air' ? createFighterManeuver(phase % 2 !== 0, phase % 2 === 0 ? -1 : 1) : undefined,
 			turret: createTurret(object), attackPass: false, lockSince: 0
 		});
 	}
 
+	function viewPosition(pilot: Pilot) {
+		return pilot.returnView ?? (pilot.spectating ?? pilot.craft).object.position;
+	}
+
+	function frameNearbyEnemies(camera: THREE.PerspectiveCamera, origin: THREE.Vector3) {
+		const vertical = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * 0.82 / camera.zoom;
+		const horizontal = vertical * camera.aspect;
+		cameraRight.crossVectors(cameraForward, worldUp).normalize();
+		cameraUp.crossVectors(cameraRight, cameraForward);
+
+		let left = -Infinity, right = Infinity, bottom = -Infinity, top = Infinity;
+		let minDepth = Infinity;
+		let tracking = 0;
+		function include(point: THREE.Vector3, radius: number) {
+			point.sub(cameraGoal);
+			const x = point.dot(cameraRight);
+			const y = point.dot(cameraUp);
+			const depth = point.dot(cameraForward) - radius;
+			minDepth = Math.min(minDepth, depth);
+			left = Math.max(left, x + radius - horizontal * depth);
+			right = Math.min(right, x - radius + horizontal * depth);
+			bottom = Math.max(bottom, y + radius - vertical * depth);
+			top = Math.min(top, y - radius + vertical * depth);
+		}
+
+		include(cameraContact.copy(origin), 8);
+		const anchorX = cameraContact.dot(cameraRight);
+		const anchorY = cameraContact.dot(cameraUp);
+		const anchorDepth = minDepth;
+		for (const enemy of targets) {
+			centerOf(enemy, cameraContact);
+			const distance = cameraContact.distanceTo(origin);
+			if (distance >= cameraTrackingLimit) continue;
+			const influence = 1 - THREE.MathUtils.smoothstep(distance, cameraTrackingDistance, cameraTrackingLimit);
+			tracking = Math.max(tracking, influence);
+			cameraContact.lerp(origin, 1 - influence);
+			include(cameraContact, 8 + Math.max(0, enemy.radius - 8) * influence);
+		}
+
+		// Retreat only as far as needed to give the lateral and vertical framing bounds room to overlap.
+		const retreat = Math.min(175, Math.max(0, 25 - minDepth, (left - right) / (2 * horizontal), (bottom - top) / (2 * vertical)));
+		const panX = THREE.MathUtils.clamp(0, Math.min(left - retreat * horizontal, (left + right) / 2),
+			Math.max(right + retreat * horizontal, (left + right) / 2));
+		const panY = THREE.MathUtils.clamp(0, Math.min(bottom - retreat * vertical, (bottom + top) / 2),
+			Math.max(top + retreat * vertical, (bottom + top) / 2));
+		const anchorHalfWidth = Math.max(0, horizontal * (anchorDepth + retreat) - 8);
+		const anchorHalfHeight = Math.max(0, vertical * (anchorDepth + retreat) - 8);
+		cameraGoal.addScaledVector(cameraForward, -retreat)
+			.addScaledVector(cameraRight, THREE.MathUtils.clamp(panX, anchorX - anchorHalfWidth, anchorX + anchorHalfWidth))
+			.addScaledVector(cameraUp, THREE.MathUtils.clamp(panY, anchorY - anchorHalfHeight, anchorY + anchorHalfHeight));
+		return tracking;
+	}
+
 	function updateCamera(pilot: Pilot, dt: number) {
-		const { direction } = pilot;
+		const { direction, state } = pilot.spectating ?? pilot.craft;
+		const origin = viewPosition(pilot);
 		const horizontal = Math.hypot(direction.x, direction.z);
-		const desiredHeading = pilot.returnView || pilot.state === 'ready'
+		const desiredHeading = pilot.returnView || pilot.craft.state === 'ready'
 			? 0 : horizontal > 0.1 ? Math.atan2(-direction.x, -direction.z) : pilot.cameraHeading;
 		const delta = desiredHeading - pilot.cameraHeading;
 		pilot.cameraHeading += Math.atan2(Math.sin(delta), Math.cos(delta)) * (1 - Math.exp(-2.05 * dt));
 		cameraGoal.copy(cameraOffset).applyAxisAngle(worldUp, pilot.cameraHeading)
-			.add(pilot.returnView ?? pilot.object.position);
+			.add(origin);
+		cameraForward.copy(cameraView).normalize().applyAxisAngle(worldUp, pilot.cameraHeading);
+		const tracking = state === 'flying' && !pilot.returnView ? frameNearbyEnemies(pilot.camera, origin) : 0;
+		const narrowScreen = THREE.MathUtils.clamp((1 - pilot.camera.aspect) / 0.45, 0, 1);
+		const zoom = THREE.MathUtils.damp(pilot.camera.zoom, 1 - 0.42 * tracking * narrowScreen, 5, dt);
+		if (Math.abs(zoom - pilot.camera.zoom) > 0.00001) {
+			pilot.camera.zoom = zoom;
+			pilot.camera.updateProjectionMatrix();
+		}
 		pilot.camera.position.lerp(cameraGoal, 1 - Math.exp(-7 * dt));
-		cameraLook.copy(cameraView).applyAxisAngle(worldUp, pilot.cameraHeading).add(pilot.camera.position);
+		cameraLook.copy(cameraForward).add(pilot.camera.position);
 		pilot.camera.lookAt(cameraLook);
 	}
 
@@ -250,37 +346,43 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	}
 
 	function resetPilot(pilot: Pilot, model: THREE.Object3D, origin: THREE.Vector3) {
-		pilot.wreckage.clear();
-		pilot.wreckage.reset(pilot.airframe, model);
-		pilot.fallVelocity.set(0, 0, 0);
-		formationAt(pilot, origin, pilot.object.position);
-		pilot.object.quaternion.identity();
-		pilot.airframe.rotation.z = 0;
-		pilot.direction.copy(forward);
+		pilot.spectating = undefined;
+		pilot.handoffAt = undefined;
+		pilot.handoffNoticeUntil = 0;
+		pilot.nextLowAltitudeTone = 0;
+		audio.setPosition(pilot.slot, pilot.craft.object.position);
+		pilot.craft.wreckage.clear();
+		pilot.craft.wreckage.reset(pilot.craft.airframe, model);
+		pilot.craft.fallVelocity.set(0, 0, 0);
+		formationAt(pilot, origin, pilot.craft.object.position);
+		pilot.craft.object.quaternion.identity();
+		pilot.craft.airframe.rotation.z = 0;
+		pilot.craft.direction.copy(forward);
 		if (!pilot.returnView) {
 			pilot.cameraHeading = 0;
-			pilot.camera.position.copy(pilot.object.position).add(cameraOffset);
+			pilot.camera.position.copy(pilot.craft.object.position).add(cameraOffset);
 		}
-		Object.assign(pilot, {
+		Object.assign(pilot.craft, {
 			state: 'ready', speed: cruiseSpeed, health: playerHealth, damageBar: undefined, cooldown: 0, lockTarget: undefined,
-			lockTime: 0, nextMissile: 0, nextFlare: 0, flareUntil: 0,
-			missileFired: false, flareFired: false
+			lockTime: 0, missiles: missile.capacity, nextMissile: 0, torpedoes: torpedo.capacity, nextTorpedo: 0,
+			nextFlare: 0, flareUntil: 0, missileFired: false, torpedoFired: false, flareFired: false, wingBreakUntil: 0
 		});
 		updateCamera(pilot, tick);
 	}
 
 	function restart() {
-		if (!battleStarted || returnFlight || local.state === 'falling') return;
+		if (!battleStarted || returnFlight || local.craft.state === 'falling') return;
 		battleStarted = false;
-		returnFlight = { origin: local.object.position.clone(), elapsed: 0, aircraftEntered: false };
+		returnFlight = { origin: viewPosition(local).clone(), elapsed: 0, aircraftEntered: false };
 		for (const pilot of pilots) prepareReturn(pilot);
 		input.reset();
 	}
 
 	function prepareReturn(pilot: Pilot) {
-		pilot.returnFrom.copy(pilot.object.position);
+		pilot.returnFrom.copy(viewPosition(pilot));
+		pilot.spectating = undefined;
 		pilot.returnView = pilot.returnFrom.clone();
-		pilot.state = 'returning';
+		pilot.craft.state = 'returning';
 	}
 
 	function stepReturn(dt: number) {
@@ -298,23 +400,26 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		if (flight.elapsed >= flyInTime) {
 			if (!flight.aircraftEntered) {
 				flight.aircraftEntered = true;
+				clearReserveAircraft();
 				const model = templates.get('player')!;
 				for (const pilot of pilots) {
 					resetPilot(pilot, model, returnCenter);
-					pilot.state = 'returning';
+					pilot.craft.state = 'returning';
 				}
 			}
 
 			const flyIn = (flight.elapsed - flyInTime) / (returnDuration - flyInTime);
 			for (const pilot of pilots) {
-				pilot.object.position.copy(pilot.returnView!);
-				pilot.object.position.z += 255 * (1 - flyIn) ** 2;
+				pilot.craft.object.position.copy(pilot.returnView!);
+				pilot.craft.object.position.z += 255 * (1 - flyIn) ** 2;
 			}
+			if (!reserves.size) spawnReserveAircraft(local.craft.object.position);
+			else placeReserveFormation(local.craft.object.position);
 		}
 		if (flight.elapsed < returnDuration) return;
 		for (const pilot of pilots) {
 			pilot.returnView = undefined;
-			pilot.state = 'ready';
+			pilot.craft.state = 'ready';
 		}
 		returnFlight = undefined;
 	}
@@ -325,10 +430,11 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		for (let index = targets.length - 1; index >= 0; index--) {
 			const enemy = targets[index];
 			patrolTarget(enemy, dt);
+			updateEnemyFlare(enemy);
 			updateEnemyAttack(enemy, dt);
 			const { x, y, z } = enemy.object.position;
 			const distant = [...pilots].every((pilot) => {
-				const view = pilot.returnView ?? pilot.object.position;
+				const view = viewPosition(pilot);
 				return Math.hypot(view.x - x, view.z - z) > 560;
 			});
 			if (distant && outsidePlayerViews(x, y, z, enemy.radius + 12)) {
@@ -367,19 +473,20 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	}
 
 	function startEncounter() {
-		if (battleStarted || returnFlight || targets.length || !templates.has('player') || local.state !== 'ready') return;
+		if (battleStarted || returnFlight || targets.length || !templates.has('player') || local.craft.state !== 'ready') return;
 		time = 0;
 		for (const shot of shots) shot.mesh.removeFromParent();
 		shots.length = 0;
 		audio.unlock();
-		const origin = local.object.position;
+		const origin = local.craft.object.position;
+		const jitter = (range: number) => (Math.random() - 0.5) * range * 2;
 		for (const [index, side] of [-1, 1].entries()) {
-			const altitude = origin.y + index * 11;
-			const point = encounterPoint(origin.x + side * 170, altitude, origin.z - (index === 0 ? 140 : 440), 12);
+			const altitude = origin.y + index * 11 + jitter(6);
+			const point = encounterPoint(origin.x + side * 170 + jitter(70), altitude, origin.z - (index === 0 ? 140 : 440) + jitter(75), 12);
 			if (point) place('fighter', point.x, altitude, point.z, 5, index);
 		}
 		for (const [kind, side] of [['gatling', -1], ['missile', 1]] as const) {
-			const island = terrain.nearestIsland(origin.x + side * 225, origin.z - 300, ({ x, z }) =>
+			const island = terrain.nearestIsland(origin.x + side * 225 + jitter(105), origin.z - 300 + jitter(130), ({ x, z }) =>
 				outsidePlayerViews(x, terrainAt(x, z) + 5, z, 18)
 				&& !targets.some(({ homeX, homeZ }) => homeX === x && homeZ === z)
 			);
@@ -388,11 +495,12 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		for (const [kind, x, z, radius] of [
 			['cruiser', 140, -305, 16], ['aegis', -150, -410, 16], ['carrier', 100, -510, 25]
 		] as const) {
-			const point = encounterPoint(origin.x + x, 5, origin.z + z, radius + 18, true);
+			const point = encounterPoint(origin.x + x + jitter(120), 5, origin.z + z + jitter(120), radius + 18, true);
 			if (point) place(kind, point.x, 0, point.z, radius);
 		}
 		battleStarted = true;
-		for (const pilot of pilots) pilot.state = 'flying';
+		for (const pilot of pilots) pilot.craft.state = 'flying';
+		for (const craft of reserves) craft.state = 'flying';
 		input.reset();
 	}
 
@@ -404,7 +512,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		return result;
 	}
 
-	function findForwardTarget(pilot: Pilot, range: number, minAlignment: number) {
+	function findForwardTarget(pilot: Aircraft, range: number, minAlignment: number) {
 		let candidate: Target | undefined;
 		let bestAlignment = minAlignment;
 		for (const target of targets) {
@@ -420,19 +528,26 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		return candidate;
 	}
 
-	function updateLock(pilot: Pilot, dt: number) {
+	function updateLock(pilot: Aircraft, dt: number) {
 		const candidate = findForwardTarget(pilot, missile.lockRange, missile.lockDot);
 		if (candidate !== pilot.lockTarget) pilot.lockTime = 0;
 		pilot.lockTarget = candidate;
-		if (pilot.lockTarget) pilot.lockTime += dt;
+		if (!candidate) return;
+		const wasLocked = pilot.lockTime >= missile.lockTime;
+		pilot.lockTime += dt;
+		if (!wasLocked && pilot.lockTime >= missile.lockTime) {
+			const owner = [...pilots].find((seat) => seat.craft === pilot);
+			if (owner) audio.play('lockConfirmed', undefined, owner.slot);
+		}
 	}
 
-	function spawnShot(kind: Shot['kind'], origin: THREE.Vector3, aim: THREE.Vector3, enemy = false, target?: Target, victim?: Pilot) {
+	function spawnShot(kind: Shot['kind'], origin: THREE.Vector3, aim: THREE.Vector3, enemy = false, target?: Target, victim?: Aircraft) {
 		const isGun = kind === 'gun';
 		const isMissile = kind === 'missile';
-		const geometry = isGun ? shotGeometry : isMissile ? missileGeometry : flareGeometry;
+		const isTorpedo = kind === 'torpedo';
+		const geometry = isGun ? shotGeometry : isMissile ? missileGeometry : isTorpedo ? torpedoGeometry : flareGeometry;
 		const material = isGun ? (enemy ? enemyGunMaterial : shotMaterial)
-			: isMissile ? (enemy ? enemyMissileMaterial : missileMaterial) : flareMaterial;
+			: isMissile ? (enemy ? enemyMissileMaterial : missileMaterial) : isTorpedo ? torpedoMaterial : flareMaterial;
 		const mesh = new THREE.Mesh(geometry, material);
 		const heading = aim.clone();
 		if (isGun) {
@@ -444,17 +559,17 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		mesh.position.copy(origin);
 		mesh.quaternion.setFromUnitVectors(forward, heading);
 		scene.add(mesh);
-		if (kind !== 'flare') audio.play(kind, origin);
+		if (isGun || isMissile) audio.play(kind, origin);
 		shots.push({
 			mesh, direction: heading, kind, enemy, target, victim, guided: isMissile, smokeDelay: 0,
-			life: isGun ? gun.lifetime : isMissile ? missile.lifetime : flare.activeTime
+			life: isGun ? gun.lifetime : isMissile ? missile.lifetime : isTorpedo ? torpedo.lifetime : flare.activeTime
 		});
 	}
 
-	function nearestFlyingPilot(position: THREE.Vector3) {
-		let victim: Pilot | undefined;
+	function nearestFlyingAircraft(position: THREE.Vector3) {
+		let victim: Aircraft | undefined;
 		let nearest = Infinity;
-		for (const pilot of pilots) {
+		for (const pilot of aircraft) {
 			if (pilot.state !== 'flying') continue;
 			const distance = pilot.object.position.distanceToSquared(position);
 			if (distance < nearest) {
@@ -465,7 +580,42 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		return victim;
 	}
 
-	function updateEnemyAttack(target: Target, dt: number, victim?: Pilot) {
+	function deployFlares(object: THREE.Object3D) {
+		audio.play('flare', object.position);
+		for (const side of [-1, 1]) {
+			launchDirection.set(side * 0.55, -0.28, 1).normalize().applyQuaternion(object.quaternion);
+			spawnShot('flare', object.position, launchDirection);
+		}
+	}
+
+	function updateEnemyFlare(target: Target) {
+		if (target.patrol !== 'air' || time < target.nextFlare) return;
+		const threatened = shots.some((shot) => shot.kind === 'missile' && !shot.enemy && shot.guided && shot.target === target
+			&& shot.mesh.position.distanceToSquared(target.object.position) <= 110 ** 2);
+		if (!threatened) return;
+		target.nextFlare = time + flare.interval * 3;
+		target.flareUntil = time + flare.activeTime;
+		deployFlares(target.object);
+	}
+
+	function enemyMissileReady(target: Target, victim: Aircraft, aligned: boolean) {
+		if (!aligned || time < victim.flareUntil) {
+			target.lockVictim = undefined;
+			return false;
+		}
+		if (target.lockVictim !== victim) {
+			target.lockVictim = victim;
+			target.lockSince = time;
+			const owner = [...pilots].find((pilot) => pilot.craft === victim);
+			if (owner) audio.play('warning', undefined, owner.slot);
+			return false;
+		}
+		if (time - target.lockSince < 0.6) return false;
+		target.lockVictim = undefined;
+		return true;
+	}
+
+	function updateEnemyAttack(target: Target, dt: number, victim?: Aircraft) {
 		target.turret?.step(dt);
 		if (target.weapon === 'none' || (target.cruiseAltitude !== undefined && target.object.position.y < target.cruiseAltitude)) return;
 		centerOf(target, targetCenter);
@@ -501,24 +651,22 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			aligned = target.aim.dot(desired) >= 0.997;
 		}
 		if (target.weapon === 'missile') {
-			if (!aligned || time < target.nextAttack || range > 570 || range < target.radius || time < victim.flareUntil) {
-				target.lockVictim = undefined;
-				return;
-			}
-			if (target.lockVictim !== victim) {
-				target.lockVictim = victim;
-				target.lockSince = time;
-				audio.play('warning', undefined, victim.slot);
-				return;
-			}
-			if (time - target.lockSince < 0.6) return;
-			target.lockVictim = undefined;
+			if (!enemyMissileReady(target, victim, aligned && time >= target.nextAttack && range <= 570 && range >= target.radius)) return;
 			target.nextAttack = time + 6;
-		} else {
-			if (!aligned || time < target.nextAttack || range < target.radius || range > 300) return;
-			target.nextAttack = Math.max(time - dt, target.nextAttack) + gun.interval;
+			spawnShot('missile', target.turret ? turretOrigin : targetCenter, target.aim, true, undefined, victim);
+			target.turret?.fired();
+			return;
 		}
-		spawnShot(target.weapon, target.turret ? turretOrigin : targetCenter, target.aim, true, undefined, victim);
+		if (target.nextAirMissile !== undefined && enemyMissileReady(
+			target, victim, target.attackPass && target.aim.dot(desired) >= missile.lockDot
+				&& time >= target.nextAirMissile && range >= 80 && range <= 430
+		)) {
+			target.nextAirMissile = time + missile.reloadTime * 3;
+			spawnShot('missile', targetCenter, target.aim, true, undefined, victim);
+		}
+		if (!aligned || time < target.nextAttack || range < target.radius || range > 300) return;
+		target.nextAttack = Math.max(time - dt, target.nextAttack) + gun.interval;
+		spawnShot('gun', target.turret ? turretOrigin : targetCenter, target.aim, true, undefined, victim);
 		target.turret?.fired();
 	}
 
@@ -539,7 +687,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			}
 		}
 		targets.splice(targets.indexOf(target), 1);
-		for (const pilot of pilots) {
+		for (const pilot of aircraft) {
 			if (pilot.lockTarget !== target) continue;
 			pilot.lockTarget = undefined;
 			pilot.lockTime = 0;
@@ -565,7 +713,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		place('fighter', position.x, position.y, position.z, 5, airborne, carrier);
 	}
 
-	function patrolTarget(target: Target, dt: number, pursuit?: Pilot) {
+	function patrolTarget(target: Target, dt: number, pursuit?: Aircraft) {
 		if (target.patrol === 'tower') return;
 		if (target.maneuver) {
 			if (pursuit) target.patrolSpeed = pursuit.speed * fighterSpeedRatio;
@@ -574,7 +722,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			if (pursuit && !climbing) {
 				const ahead = patrolOffset.copy(target.object.position).addScaledVector(target.velocity, 1);
 				target.attackPass = target.maneuver.update(
-					dt, target.object, target.velocity, target.patrolSpeed, pursuit, groundAt(ahead.x, ahead.z)
+					dt, target.object, target.velocity, target.patrolSpeed, pursuit, groundAt(ahead.x, ahead.z),
+					reserves.has(pursuit)
 				);
 				return;
 			}
@@ -637,8 +786,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 					wreckage.impact(scene, object.position, velocity);
 				}
 				wreckage.step(dt, terrainAt, waterEffects.splash);
-				if (!wreck.falling && wreck.age > 8 && ![...pilots].some((pilot) =>
-					Math.hypot(pilot.object.position.x - object.position.x, pilot.object.position.z - object.position.z) <= 900
+				if (!wreck.falling && wreck.age > 8 && ![...pilots].some(({ craft }) =>
+					Math.hypot(craft.object.position.x - object.position.x, craft.object.position.z - object.position.z) <= 900
 				)) {
 					wreckage.clear();
 					object.removeFromParent();
@@ -661,17 +810,18 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		return closest.distanceToSquared(center) < radius * radius;
 	}
 
-	function canBeHit(pilot: Pilot) {
+	function canBeHit(pilot: Aircraft) {
 		return pilot.state === 'flying' || pilot.state === 'falling';
 	}
 
-	function hitPilot(pilot: Pilot, shot: Shot, point: THREE.Vector3) {
+	function hitPilot(pilot: Aircraft, shot: Shot, point: THREE.Vector3) {
 		if (shot.kind === 'missile') {
 			startHitSmoke(pilot.object);
 			audio.play('missileHit', point);
 		}
 		pilot.damageBar = recordDamage(pilot.damageBar, pilot.health, hudTime);
-		pilot.health = Math.max(0, pilot.health - (shot.kind === 'gun' ? gun.damage : missile.damage));
+		const damage = (shot.kind === 'gun' ? gun.damage : missile.damage) * (reserves.has(pilot) ? reserveDamageScale : 1);
+		pilot.health = Math.max(0, Math.round((pilot.health - damage) * 1000) / 1000);
 		if (pilot.health > 0) return;
 		if (pilot.state === 'flying') {
 			pilot.state = 'falling';
@@ -680,7 +830,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		pilot.wreckage.hit(scene, point, pilot.object.position, pilot.fallVelocity);
 	}
 
-	function impact(pilot: Pilot, momentum: THREE.Vector3) {
+	function impact(pilot: Aircraft, momentum: THREE.Vector3) {
 		pilot.object.position.y = groundAt(pilot.object.position.x, pilot.object.position.z) + 1.2;
 		pilot.state = 'crashed';
 		pilot.health = 0;
@@ -689,7 +839,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		pilot.wreckage.impact(scene, pilot.object.position, momentum);
 	}
 
-	function stepWreck(pilot: Pilot, dt: number) {
+	function stepWreck(pilot: Aircraft, dt: number) {
 		if (pilot.state === 'falling') {
 			if (descend(pilot.object, pilot.fallVelocity, dt)) impact(pilot, pilot.fallVelocity);
 			else pilot.speed = pilot.fallVelocity.length();
@@ -730,7 +880,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			if (shot.kind === 'missile' && shot.guided) {
 				if (shot.enemy
 					? !shot.victim || !canBeHit(shot.victim) || time < shot.victim.flareUntil
-					: !targets.includes(shot.target!)) {
+					: !shot.target || !targets.includes(shot.target) || time < shot.target.flareUntil) {
 					shot.guided = false;
 				} else {
 					if (shot.enemy) desired.copy(shot.victim!.object.position);
@@ -741,14 +891,23 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 				}
 			}
 
-			const velocity = shot.kind === 'gun' ? gun.speed : shot.kind === 'missile' ? missile.speed : 32;
+			const position = shot.mesh.position;
+			const isTorpedo = shot.kind === 'torpedo';
+			const dropping = isTorpedo && position.y > torpedo.waterline;
+			const velocity = shot.kind === 'gun' ? gun.speed : shot.kind === 'missile' ? missile.speed
+				: isTorpedo ? torpedo.speed * (dropping ? 0.3 : 1) : 32;
 			segment.start.copy(shot.mesh.position);
-			shot.mesh.position.addScaledVector(shot.direction, velocity * dt);
-			segment.end.copy(shot.mesh.position);
+			position.addScaledVector(shot.direction, velocity * dt);
+			if (dropping) position.y = Math.max(torpedo.waterline, position.y - torpedo.dropSpeed * dt);
+			const grounded = isTorpedo && terrainAt(position.x, position.z) >= position.y;
+			if (dropping && position.y === torpedo.waterline && !grounded) {
+				waterEffects.splash(position.x, position.z, 1.2);
+			}
+			segment.end.copy(position);
 			let hit = false;
-			if (shot.life > 0 && (shot.kind === 'gun' || shot.guided)) {
+			if (shot.life > 0 && !grounded && (shot.kind === 'gun' || shot.guided || (isTorpedo && !dropping))) {
 				if (shot.enemy) {
-					const victim = shot.kind === 'missile' ? shot.victim : [...pilots].find(
+					const victim = shot.kind === 'missile' ? shot.victim : [...aircraft].find(
 						(pilot) => canBeHit(pilot) && intersects(pilot.object.position, 2.3)
 					);
 					if (victim && canBeHit(victim) && intersects(victim.object.position, 2.3)) {
@@ -756,29 +915,34 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 						hitPilot(victim, shot, closest);
 					}
 				} else {
-					const victim = targets.find((target) =>
-						(shot.kind === 'gun' || shot.target === target) && intersects(centerOf(target, targetCenter), target.radius)
-					);
+					const victim = targets.find((target) => isTorpedo
+						? target.patrol === 'sea' && intersects(target.object.position, target.radius)
+						: (shot.kind === 'gun' || shot.target === target) && intersects(centerOf(target, targetCenter), target.radius));
 					if (victim) {
 						if (shot.kind === 'missile') {
 							audio.play('missileHit', closest);
 							if (victim.patrol === 'air') startHitSmoke(victim.object);
 						}
+						if (isTorpedo) {
+							audio.play('missileHit', closest);
+							waterEffects.splash(closest.x, closest.z, 3);
+						}
 						victim.damageBar = recordDamage(victim.damageBar, victim.health, hudTime);
-						victim.health = Math.max(0, victim.health - (shot.kind === 'gun' ? gun.damage : missile.damage));
+						const damage = shot.kind === 'gun' ? gun.damage : isTorpedo ? torpedo.damage : missile.damage;
+						victim.health = Math.max(0, victim.health - damage);
 						if (victim.health === 0) removeTarget(victim);
 						hit = true;
 					}
 				}
 			}
-			if (hit || shot.life <= 0 || shot.mesh.position.y < 0) {
+			if (hit || grounded || shot.life <= 0 || position.y < 0) {
 				scene.remove(shot.mesh);
 				shots.splice(index, 1);
 			}
 		}
 	}
 
-	function stepPilot(pilot: Pilot, dt: number, controls: FlightControls) {
+	function stepPilot(pilot: Aircraft, dt: number, controls: FlightControls, allowGuns = true) {
 		if (pilot.state !== 'flying') return;
 		pilot.speed = THREE.MathUtils.clamp(pilot.speed + controls.throttle * 36 * dt, 32, 120);
 		const yaw = THREE.MathUtils.clamp(
@@ -798,39 +962,221 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 
 		updateLock(pilot, dt);
 		pilot.cooldown -= dt;
-		if (pilot.cooldown <= 0 && findForwardTarget(pilot, gun.autoRange, gun.autoDot)) {
+		if (allowGuns && pilot.cooldown <= 0 && findForwardTarget(pilot, gun.autoRange, gun.autoDot)) {
 			spawnShot('gun', launchDirection.copy(pilot.object.position).addScaledVector(pilot.direction, 5), pilot.direction);
 			pilot.cooldown = Math.max(-dt, pilot.cooldown) + gun.interval;
 		}
+		if (pilot.missiles < missile.capacity && time >= pilot.nextMissile) {
+			pilot.missiles++;
+			pilot.nextMissile += missile.reloadTime;
+		}
 		if (!controls.missile) pilot.missileFired = false;
-		if (controls.missile && !pilot.missileFired && pilot.lockTarget && pilot.lockTime >= missile.lockTime && time >= pilot.nextMissile) {
+		if (controls.missile && !pilot.missileFired && pilot.lockTarget && pilot.lockTime >= missile.lockTime && pilot.missiles > 0) {
 			spawnShot('missile', launchDirection.copy(pilot.object.position).addScaledVector(pilot.direction, 5), pilot.direction, false, pilot.lockTarget);
-			pilot.nextMissile = time + missile.interval;
+			if (pilot.missiles === missile.capacity) pilot.nextMissile = time + missile.reloadTime;
+			pilot.missiles--;
 			pilot.missileFired = true;
+		}
+		if (pilot.torpedoes < torpedo.capacity && time >= pilot.nextTorpedo) {
+			pilot.torpedoes++;
+			pilot.nextTorpedo += torpedo.reloadTime;
+		}
+		if (!controls.torpedo) pilot.torpedoFired = false;
+		if (controls.torpedo && !pilot.torpedoFired && pilot.torpedoes > 0) {
+			plungeTorpedo(pilot);
+			if (pilot.torpedoes === torpedo.capacity) pilot.nextTorpedo = time + torpedo.reloadTime;
+			pilot.torpedoes--;
+			pilot.torpedoFired = true;
 		}
 		if (!controls.flare) pilot.flareFired = false;
 		if (controls.flare && !pilot.flareFired && time >= pilot.nextFlare) {
 			pilot.nextFlare = time + flare.interval;
 			pilot.flareUntil = time + flare.activeTime;
 			pilot.flareFired = true;
-			audio.play('flare', pilot.object.position);
-			for (const side of [-1, 1]) {
-				launchDirection.set(side * 0.55, -0.28, 1).normalize().applyQuaternion(pilot.object.quaternion);
-				spawnShot('flare', pilot.object.position, launchDirection);
+			deployFlares(pilot.object);
+		}
+	}
+
+	function plungeTorpedo(pilot: Aircraft) {
+		desired.copy(pilot.direction).setY(0);
+		if (desired.lengthSq() < 0.001) {
+			launchDirection.copy(localRight).applyQuaternion(pilot.object.quaternion);
+			desired.crossVectors(worldUp, launchDirection);
+		}
+		desired.normalize();
+		spawnShot('torpedo', pilot.object.position, desired);
+	}
+
+	function placeReserveFormation(origin: THREE.Vector3) {
+		let index = 0;
+		for (const craft of reserves) {
+			const x = formationOffsets[index++];
+			craft.object.position.set(origin.x + x, origin.y + 4, origin.z - 40 + Math.abs(x) * 0.38);
+		}
+	}
+
+	function spawnReserveAircraft(origin: THREE.Vector3) {
+		const model = templates.get('player')!;
+		for (let index = 0; index < formationOffsets.length; index++) {
+			const craft = createAircraft();
+			craft.wingLane = index;
+			craft.object.add(craft.airframe);
+			craft.wreckage.reset(craft.airframe, model);
+			scene.add(craft.object);
+			aircraft.add(craft);
+			reserves.add(craft);
+		}
+		placeReserveFormation(origin);
+	}
+
+	function removeAircraft(craft: Aircraft) {
+		craft.state = 'crashed';
+		craft.wreckage.clear();
+		craft.object.removeFromParent();
+		aircraft.delete(craft);
+	}
+
+	function clearReserveAircraft() {
+		for (const craft of reserves) removeAircraft(craft);
+		for (const craft of retired) removeAircraft(craft);
+		reserves.clear();
+		retired.clear();
+	}
+
+	function stepWingman(craft: Aircraft, dt: number) {
+		if (craft.state !== 'flying') return;
+		const origin = craft.object.position;
+		let enemy: Target | undefined;
+		let best = Infinity;
+		for (const target of targets) {
+			const distance = Math.hypot(origin.x - target.object.position.x, origin.z - target.object.position.z);
+			const preferred = craft.wingLane % 2 === 0 ? target.patrol === 'air' : target.patrol !== 'air';
+			const score = distance + (preferred ? 0 : 125);
+			if (score < best) {
+				best = score;
+				enemy = target;
 			}
 		}
+		if (!enemy) return;
+		const enemyPosition = enemy.object.position;
+		const horizontalRange = Math.hypot(origin.x - enemyPosition.x, origin.z - enemyPosition.z);
+		if (horizontalRange < 100 && time >= craft.wingBreakUntil) {
+			craft.wingDeparture.copy(craft.direction).setY(0);
+			if (craft.wingDeparture.lengthSq() < 0.001) craft.wingDeparture.copy(forward);
+			craft.wingDeparture.normalize().applyAxisAngle(worldUp, craft.wingLane < 2 ? 0.9 : -0.9);
+			craft.wingBreakUntil = time + 3.2 + craft.wingLane * 0.3;
+		}
+		const breaking = time < craft.wingBreakUntil;
+		const laneAltitude = 56 + craft.wingLane * 11;
+		if (breaking) {
+			wingAim.copy(origin).addScaledVector(craft.wingDeparture, 170);
+			wingAim.y = laneAltitude;
+		} else {
+			centerOf(enemy, wingAim);
+			if (enemy.patrol === 'air') wingAim.addScaledVector(enemy.velocity, Math.min(horizontalRange / gun.speed, 1));
+			wingAim.y = THREE.MathUtils.clamp(wingAim.y, laneAltitude - 14, laneAltitude + 20);
+		}
+		const lookAhead = craft.speed * 0.85;
+		const aheadGround = groundAt(origin.x + craft.direction.x * lookAhead, origin.z + craft.direction.z * lookAhead);
+		wingAim.y = Math.max(wingAim.y, aheadGround + 25, groundAt(wingAim.x, wingAim.z) + 14);
+		wingAim.sub(origin).applyQuaternion(wingRotation.copy(craft.object.quaternion).invert());
+		const yaw = Math.atan2(-wingAim.x, -wingAim.z);
+		const pitch = Math.atan2(wingAim.y, Math.hypot(wingAim.x, wingAim.z));
+		stepPilot(craft, dt, {
+			pitch: THREE.MathUtils.clamp(-pitch * 1.5, -0.42, 0.42),
+			yaw: THREE.MathUtils.clamp(yaw * 1.35, -0.51, 0.51),
+			roll: 0, throttle: 0, missile: false, torpedo: false, flare: false, gamepad: false
+		}, !breaking);
+	}
+
+	function safeReserve(previous: Aircraft) {
+		let safest: Aircraft | undefined;
+		let best = -Infinity;
+		for (const craft of reserves) {
+			if (craft.state !== 'flying') continue;
+			const position = craft.object.position;
+			if (position.y - groundAt(position.x, position.z) < 12) continue;
+			let separation = 360;
+			for (const enemy of targets) {
+				separation = Math.min(separation, position.distanceTo(enemy.object.position) - enemy.radius);
+			}
+			if (separation < 44 || targets.some((enemy) => enemy.lockVictim === craft)) continue;
+			const inDanger = shots.some((shot) => {
+				if (!shot.enemy) return false;
+				if (shot.kind === 'missile') return shot.guided && shot.victim === craft;
+				if (shot.kind !== 'gun') return false;
+				threatLine.start.copy(shot.mesh.position);
+				threatLine.end.copy(shot.mesh.position).addScaledVector(shot.direction, gun.speed * Math.min(0.42, shot.life));
+				threatLine.closestPointToPoint(position, true, threatPoint);
+				return position.distanceToSquared(threatPoint) < 36;
+			});
+			if (inDanger) continue;
+			const score = separation + craft.health - position.distanceTo(previous.object.position) * 0.14;
+			if (score > best) { best = score; safest = craft; }
+		}
+		return safest;
+	}
+
+	function transferControls() {
+		for (const pilot of pilots) {
+			const craft = pilot.craft;
+			if (craft.state !== 'falling' && craft.state !== 'crashed') continue;
+			pilot.handoffAt ??= hudTime + 0.75;
+			if (hudTime < pilot.handoffAt) continue;
+			const previousView = viewPosition(pilot);
+			const next = safeReserve(pilot.spectating ?? craft);
+			if (!next) {
+				if (pilot.spectating?.state === 'flying') continue;
+				const ally = nearestFlyingAircraft(previousView);
+				const destination = ally?.object.position ?? craft.object.position;
+				pilot.camera.position.add(destination).sub(previousView);
+				pilot.spectating = ally;
+				audio.setPosition(pilot.slot, destination);
+				continue;
+			}
+			reserves.delete(next);
+			retired.add(craft);
+			pilot.camera.position.add(next.object.position).sub(previousView);
+			pilot.spectating = undefined;
+			pilot.craft = next;
+			next.damageBar = undefined;
+			next.lockTarget = undefined;
+			next.lockTime = 0;
+			pilot.handoffAt = undefined;
+			pilot.handoffNoticeUntil = hudTime + 1.8;
+			pilot.nextLowAltitudeTone = 0;
+			audio.setPosition(pilot.slot, next.object.position);
+			if (pilot === local) input.reset();
+		}
+	}
+
+	function updateLowAltitudeWarning(pilot: Pilot) {
+		if (pilot.craft.state !== 'flying') return;
+		const { x, y, z } = pilot.craft.object.position;
+		const clearance = y - groundAt(x, z);
+		if (clearance > lowAltitudeThreshold) {
+			pilot.nextLowAltitudeTone = 0;
+			return;
+		}
+		if (hudTime < pilot.nextLowAltitudeTone) return;
+		const proximity = 1 - THREE.MathUtils.clamp(clearance / lowAltitudeThreshold, 0, 1);
+		audio.play('lowAltitude', undefined, pilot.slot, 0.15 + 0.85 * proximity);
+		pilot.nextLowAltitudeTone = hudTime + lowAltitudeInterval;
 	}
 
 	function step(dt: number, controls: FlightControls) {
 		hudTime += dt;
-		for (const pilot of pilots) stepWreck(pilot, dt);
+		for (const craft of aircraft) stepWreck(craft, dt);
 		stepEnemyWrecks(dt);
 		stepHitSmoke(dt);
 		waterEffects.step(dt);
 		missileSmoke.step(dt);
 		if (!battleStarted) {
 			if (returnFlight) stepReturn(dt);
-			else for (const pilot of pilots) pilot.object.position.addScaledVector(forward, cruiseSpeed * dt);
+			else {
+				for (const pilot of pilots) pilot.craft.object.position.addScaledVector(forward, cruiseSpeed * dt);
+				placeReserveFormation(local.craft.object.position);
+			}
 			sweepOldEncounter(dt);
 			return;
 		}
@@ -838,24 +1184,31 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			updateShots(dt);
 			return;
 		}
+		// Commit control changes before simulating movement and damage for this tick.
+		transferControls();
 		const assist = localAssist?.();
-		stepPilot(local, dt, assist ? {
+		stepPilot(local.craft, dt, assist ? {
 			...controls, pitch: assist.pitch || controls.pitch, yaw: assist.yaw || controls.yaw,
 			roll: assist.roll || controls.roll, throttle: assist.throttle || controls.throttle,
 			missile: assist.missile || controls.missile,
+			torpedo: assist.torpedo || controls.torpedo,
 			flare: assist.flare || controls.flare
 		} : controls);
-		for (const pilot of pilots) if (pilot.controls) stepPilot(pilot, dt, pilot.controls());
+		for (const pilot of pilots) if (pilot.controls) stepPilot(pilot.craft, dt, pilot.controls());
+		for (const craft of reserves) stepWingman(craft, dt);
 		time += dt;
 		for (const target of targets) {
-			const pursuit = nearestFlyingPilot(target.object.position);
+			const pursuit = nearestFlyingAircraft(target.object.position);
 			patrolTarget(target, dt, pursuit);
+			updateEnemyFlare(target);
 			updateEnemyAttack(target, dt, pursuit);
 			launchCarrierFighter(target);
 		}
 		updateShots(dt);
-		if (!targets.length) {
-			for (const pilot of pilots) if (pilot.state === 'flying' || pilot.state === 'ready') pilot.state = 'complete';
+		if (targets.length) {
+			for (const pilot of pilots) updateLowAltitudeWarning(pilot);
+		} else for (const pilot of pilots) {
+			if (pilot.craft.state === 'flying' || pilot.craft.state === 'ready') pilot.craft.state = 'complete';
 		}
 	}
 
@@ -866,8 +1219,9 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	}
 
 	function navigationFor(pilot: Pilot) {
-		const { camera, object } = pilot;
-		const origin = object.position;
+		const { camera } = pilot;
+		const craft = pilot.spectating ?? pilot.craft;
+		const origin = craft.object.position;
 		const contacts: RadarMark[] = [];
 		const edges: EdgeMarker[] = [];
 		const radarPoint = (x: number, z: number) => ({
@@ -891,11 +1245,11 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			if (limit <= 0) continue;
 			edges.push({ x: 50 + dx / limit, y: 50 + dy / limit, angle: Math.atan2(dy, dx * camera.aspect) });
 		}
-		for (const ally of pilots) {
-			if (ally !== pilot && ally.state !== 'crashed') addContact(ally.object.position, 'ally');
+		for (const ally of aircraft) {
+			if (ally !== craft && ally.state !== 'crashed') addContact(ally.object.position, 'ally');
 		}
 		const radar: Radar = {
-			heading: Math.atan2(pilot.direction.x, -pilot.direction.z),
+			heading: Math.atan2(craft.direction.x, -craft.direction.z),
 			contacts,
 			islands: terrain.islands()
 				.filter(({ x, z, radius }) => Math.hypot(x - origin.x, z - origin.z) < radarRange + radius)
@@ -932,6 +1286,16 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		context.rotate(status.radar.heading - Math.PI / 2);
 		drawTriangle(context, '#fff4d8');
 		context.restore();
+		context.save();
+		context.font = 'bold 16px system-ui';
+		const label = `아군 ${status.allies}`;
+		const labelX = left + size + 8;
+		const labelWidth = Math.ceil(context.measureText(label).width) + 14;
+		context.fillStyle = '#10232ce8';
+		context.fillRect(labelX, top + 3, labelWidth, 24);
+		context.fillStyle = '#a7faed';
+		context.fillText(label, labelX + 7, top + 21);
+		context.restore();
 
 		for (const marker of status.edges) {
 			context.save();
@@ -953,35 +1317,39 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	}
 
 	function hudFor(pilot: Pilot): FlightHud {
-		const target = pilot.state === 'flying' ? pilot.lockTarget : undefined;
-		const lock = !target ? 'searching' : pilot.lockTime >= missile.lockTime ? 'locked' : 'acquiring';
-		const aim = pilot.state === 'ready' || pilot.state === 'flying'
-			? screenPoint(aimPoint.copy(pilot.object.position).addScaledVector(pilot.direction, 70), pilot.camera)
+		const target = pilot.craft.state === 'flying' ? pilot.craft.lockTarget : undefined;
+		const lock = !target ? 'searching' : pilot.craft.lockTime >= missile.lockTime ? 'locked' : 'acquiring';
+		const aim = pilot.craft.state === 'ready' || pilot.craft.state === 'flying'
+			? screenPoint(aimPoint.copy(pilot.craft.object.position).addScaledVector(pilot.craft.direction, 70), pilot.camera)
 			: undefined;
 		return {
 			lock,
 			...navigationFor(pilot),
+			allies: [...aircraft].filter((craft) => craft.health > 0 && (craft.state === 'flying' || craft.state === 'complete')).length,
 			aim,
 			marker: target ? screenPoint(centerOf(target, targetCenter), pilot.camera) : undefined
 		};
 	}
 
 	function textFor(pilot: Pilot): FlightText {
-		if (pilot.state === 'ready' || pilot.state === 'returning') {
+		if (pilot.craft.state === 'ready' || pilot.craft.state === 'returning') {
 			return { message: pilot.slot === 0 ? undefined : '호스트의 게임 시작 대기' };
 		}
-		if (pilot.state === 'complete') return { message: '표적 전부 격파' };
-		if (pilot.state === 'falling') return { message: '기체 격추 · 추락 중' };
-		if (pilot.state === 'crashed') return { message: '기체 추락' };
-		const missileWait = Math.max(0, pilot.nextMissile - time);
-		const flareWait = Math.max(0, pilot.nextFlare - time);
-		const locked = pilot.lockTarget && pilot.lockTime >= missile.lockTime;
-		const missileText = missileWait > 0 ? `미사일 ${missileWait.toFixed(1)}초` : locked ? '미사일 락온' : '미사일 준비';
-		const flareText = flareWait > 0 ? `플레어 ${flareWait.toFixed(1)}초` : '플레어 준비';
-		const incoming = shots.some((shot) => shot.victim === pilot && shot.kind === 'missile' && shot.guided);
+		if (pilot.craft.state === 'complete' || (pilot.spectating && !targets.length)) return { message: '표적 전부 격파' };
+		if (pilot.spectating) {
+			const wingman = reserves.has(pilot.spectating);
+			return { message: wingman ? '아군기 관전 · 조종권 인계 대기' : '아군 플레이어 관전',
+				altitude: `고도 ${Math.round(pilot.spectating.object.position.y)} m` };
+		}
+		if (pilot.craft.state === 'falling') return { message: '기체 격추 · 추락 중' };
+		if (pilot.craft.state === 'crashed') return {
+			message: targets.length && [...reserves].some((craft) => craft.state === 'flying') ? '안전한 아군 기체 대기 중' : '기체 추락'
+		};
+		const incoming = shots.some((shot) => shot.victim === pilot.craft && shot.kind === 'missile' && shot.guided);
 		const warning = incoming ? '적 미사일 접근'
-			: targets.some((enemy) => enemy.lockVictim === pilot) ? '적 미사일 락온' : undefined;
-		return { altitude: `고도 ${Math.round(pilot.object.position.y)} m`, weapons: `${missileText} · ${flareText}`, warning };
+			: targets.some((enemy) => enemy.lockVictim === pilot.craft) ? '적 미사일 락온' : undefined;
+		return { altitude: `고도 ${Math.round(pilot.craft.object.position.y)} m`, warning,
+			message: pilot.handoffNoticeUntil > hudTime ? '아군 기체 조종권 인계' : undefined };
 	}
 
 	function drawHealthBars(context: CanvasRenderingContext2D, camera: THREE.Camera, width: number, height: number) {
@@ -1001,9 +1369,71 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		function drawTarget(target: Target) {
 			draw(target.object, target.health, target.maxHealth, target.damageBar, target.patrol === 'air' ? 4.5 : 10);
 		}
-		for (const pilot of pilots) draw(pilot.object, pilot.health, playerHealth, pilot.damageBar);
+		for (const craft of aircraft) draw(craft.object, craft.health, playerHealth, craft.damageBar);
 		for (const target of targets) drawTarget(target);
 		for (const wreck of enemyWrecks) drawTarget(wreck.target);
+	}
+
+	function drawWeaponCharge(context: CanvasRenderingContext2D, craft: Aircraft, width: number, height: number) {
+		const x = width - 85;
+		const y = height - 15;
+		const charging = (next: number, duration: number) => THREE.MathUtils.clamp(1 - (next - time) / duration, 0, 1);
+		const outline = '#fff4d8';
+		const backing = '#10232c';
+		const charge = '#a7faed';
+		context.save();
+		context.lineWidth = 2;
+		context.strokeStyle = outline;
+		function drawRound(xOffset: number, row: number, progress: number, underwater: boolean) {
+			const tail = underwater ? 4 : 7;
+			context.beginPath();
+			context.moveTo(xOffset, row - tail);
+			context.lineTo(xOffset + 9, row - 4);
+			context.lineTo(xOffset + 31, row - 4);
+			context.lineTo(xOffset + 40, row - (underwater ? 2 : 0));
+			if (underwater) context.lineTo(xOffset + 40, row + 2);
+			context.lineTo(xOffset + 31, row + 4);
+			context.lineTo(xOffset + 9, row + 4);
+			context.lineTo(xOffset, row + tail);
+			context.closePath();
+			context.fillStyle = backing;
+			context.fill();
+			context.save();
+			context.clip();
+			context.fillStyle = underwater ? '#ffcf87' : charge;
+			context.fillRect(xOffset, row - tail, 40 * progress, 2 * tail);
+			context.restore();
+			context.stroke();
+		}
+		for (let slot = 0; slot < missile.capacity; slot++) {
+			const progress = slot < craft.missiles ? 1 : slot === craft.missiles ? charging(craft.nextMissile, missile.reloadTime) : 0;
+			drawRound(x, y - slot * 18, progress, false);
+		}
+		for (let slot = 0; slot < torpedo.capacity; slot++) {
+			const progress = slot < craft.torpedoes ? 1 : slot === craft.torpedoes ? charging(craft.nextTorpedo, torpedo.reloadTime) : 0;
+			drawRound(x - 50, y - slot * 18, progress, true);
+		}
+
+		const centerX = width - 22;
+		const centerY = y - 9;
+		const radius = 13;
+		const flareCharge = charging(craft.nextFlare, flare.interval);
+		context.beginPath();
+		context.arc(centerX, centerY, radius, 0, Math.PI * 2);
+		context.fillStyle = backing;
+		context.fill();
+		context.stroke();
+		const top = -Math.PI / 2;
+		context.beginPath();
+		context.moveTo(centerX, centerY);
+		context.arc(centerX, centerY, radius - 2, top, top + Math.PI * 2 * flareCharge);
+		context.closePath();
+		context.fillStyle = charge;
+		context.fill();
+		context.fillStyle = flareCharge > 0.5 ? backing : outline;
+		context.fillRect(centerX - 1, centerY - 4, 2, 8);
+		context.fillRect(centerX - 4, centerY - 1, 8, 2);
+		context.restore();
 	}
 
 	function drawRemoteText(context: CanvasRenderingContext2D, text: FlightText, width: number, height: number) {
@@ -1013,7 +1443,6 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		context.textAlign = 'right';
 		if (text.altitude) context.fillText(text.altitude, width - 12, 25);
 		context.textAlign = 'center';
-		if (text.weapons) context.fillText(text.weapons, width / 2, height - 14);
 		if (text.message) context.fillText(text.message, width / 2, height * 0.36);
 		if (text.warning) {
 			context.fillStyle = '#ff826e';
@@ -1023,14 +1452,16 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	}
 
 	function renderFlightFrame(pilot: Pilot, renderer: THREE.WebGLRenderer, context: CanvasRenderingContext2D) {
-		const view = pilot.returnView ?? pilot.object.position;
-		water.position.set(view.x, 0, view.z);
+		const view = viewPosition(pilot);
+		water.centerAt(view);
 		renderer.render(scene, pilot.camera);
 		// Logical HUD dimensions are double the shared pixel raster.
 		const width = context.canvas.width * 2;
 		const height = context.canvas.height * 2;
-		context.drawImage(renderer.domElement, 0, 0, width, height);
-		const inMenu = pilot.state === 'ready' || pilot.state === 'returning';
+		const sourceWidth = context.canvas.width;
+		const sourceHeight = context.canvas.height;
+		context.drawImage(renderer.domElement, 0, renderer.domElement.height - sourceHeight, sourceWidth, sourceHeight, 0, 0, width, height);
+		const inMenu = pilot.craft.state === 'ready' || pilot.craft.state === 'returning';
 		if (!inMenu) {
 			const hud = hudFor(pilot);
 			drawNavigation(context, hud, width, height);
@@ -1048,6 +1479,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 				context.strokeRect(x - 11, y - 11, 22, 22);
 			}
 		}
+		if (pilot.craft.state === 'flying') drawWeaponCharge(context, pilot.craft, width, height);
 		if (pilot.slot !== 0) drawRemoteText(context, textFor(pilot), width, height);
 	}
 
@@ -1063,28 +1495,43 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		context.imageSmoothingEnabled = false;
 		if (!remoteRenderer) {
 			remoteRenderer = new THREE.WebGLRenderer({ antialias: false });
-			remoteRenderer.setSize(surface.width, surface.height, false);
+			remoteRenderer.setSize(rasterWidth, rasterWidth, false);
 		}
 		const pilot = createPilot(slot, controls);
 		pilot.camera.aspect = surface.width / surface.height;
 		pilot.camera.updateProjectionMatrix();
-		pilot.object.add(pilot.airframe);
-		resetPilot(pilot, model, local.object.position);
+		pilot.craft.object.add(pilot.craft.airframe);
+		resetPilot(pilot, model, local.craft.object.position);
 		if (returnFlight) {
 			prepareReturn(pilot);
 			pilot.returnFrom.copy(returnFlight.origin);
-		} else if (battleStarted) pilot.state = targets.length ? 'flying' : 'complete';
+		} else if (battleStarted) pilot.craft.state = targets.length ? 'flying' : 'complete';
+		aircraft.add(pilot.craft);
 		const stream = surface.captureStream(30);
-		audio.addRemote(slot, pilot.object.position, stream);
+		audio.addRemote(slot, pilot.craft.object.position, stream);
 		pilot.output = { canvas: surface, context, stream };
 		pilots.add(pilot);
-		scene.add(pilot.object);
-		return { stream, close: () => {
+		scene.add(pilot.craft.object);
+		return { stream, resize(width: number, height: number) {
+			const raster = fitFlightRaster(width, height);
+			if (surface.width !== raster.width || surface.height !== raster.height) {
+				surface.width = raster.width;
+				surface.height = raster.height;
+				context.setTransform(0.5, 0, 0, 0.5, 0, 0);
+				context.imageSmoothingEnabled = false;
+			}
+			pilot.camera.aspect = width / height;
+			pilot.camera.updateProjectionMatrix();
+		}, close: () => {
 			pilots.delete(pilot);
 			audio.removeRemote(slot);
-			pilot.state = 'crashed';
-			pilot.wreckage.clear();
-			scene.remove(pilot.object);
+			if (battleStarted && pilot.craft.state === 'flying') {
+				pilot.craft.wingLane = slot - 1;
+				pilot.craft.wingBreakUntil = 0;
+				reserves.add(pilot.craft);
+			}
+			else if (battleStarted) retired.add(pilot.craft);
+			else removeAircraft(pilot.craft);
 			stream.getTracks().forEach((track) => track.stop());
 		} };
 	}
@@ -1093,10 +1540,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		const width = canvas.clientWidth;
 		const height = canvas.clientHeight;
 		if (width === 0 || height === 0) return;
-		const portrait = height > width;
-		const scale = Math.min(1, (portrait ? rasterHeight : rasterWidth) / width, (portrait ? rasterWidth : rasterHeight) / height);
-		const rasterX = Math.max(1, Math.round(width * scale));
-		const rasterY = Math.max(1, Math.round(height * scale));
+		const { width: rasterX, height: rasterY } = fitFlightRaster(width, height);
 		if (canvas.width !== rasterX || canvas.height !== rasterY || renderer.domElement.width !== rasterX || renderer.domElement.height !== rasterY) {
 			canvas.width = rasterX;
 			canvas.height = rasterY;
@@ -1121,9 +1565,10 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			accumulator -= tick;
 		}
 		terrain.sync(
-			Array.from(pilots, (pilot) => pilot.returnView ?? pilot.object.position),
+			Array.from(pilots, viewPosition),
 			[
 				...targets.map((target) => target.object.position),
+				...[...aircraft].filter((craft) => canBeHit(craft)).map((craft) => craft.object.position),
 				...enemyWrecks.filter((wreck) => wreck.falling).map((wreck) => wreck.target.object.position)
 			]
 		);
@@ -1132,11 +1577,14 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		if (remoteRenderer && now >= nextRemoteFrame) {
 			nextRemoteFrame = now + 1000 / 30;
 			for (const pilot of pilots) {
-				if (pilot.output) renderFlightFrame(pilot, remoteRenderer, pilot.output.context);
+				if (!pilot.output) continue;
+				const { canvas: surface, context } = pilot.output;
+				remoteRenderer.setViewport(0, 0, surface.width, surface.height);
+				renderFlightFrame(pilot, remoteRenderer, context);
 			}
 		}
 		if (now - lastReport >= 100) {
-			report({ state: local.state, canStart: !returnFlight && !battleStarted && !targets.length, text: textFor(local) });
+			report({ state: local.spectating ? (targets.length ? 'spectating' : 'complete') : local.craft.state, canStart: !returnFlight && !battleStarted && !targets.length, text: textFor(local) });
 			lastReport = now;
 		}
 		frameId = requestAnimationFrame(frame);
@@ -1163,8 +1611,9 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		else disposeModel(model);
 	})).then(() => {
 		if (!active) return;
-		local.object.add(local.airframe);
-		resetPilot(local, templates.get('player')!, local.object.position.clone());
+		local.craft.object.add(local.craft.airframe);
+		resetPilot(local, templates.get('player')!, local.craft.object.position.clone());
+		spawnReserveAircraft(local.craft.object.position);
 		frameId = requestAnimationFrame(frame);
 	}).catch((error: unknown) => {
 		if (active) fail(error);
@@ -1181,14 +1630,15 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		missileSmoke.dispose();
 		for (const model of templates.values()) disposeModel(model);
 		terrain.dispose();
-		disposeModel(water);
-		for (const geometry of [shotGeometry, missileGeometry, flareGeometry]) geometry.dispose();
-		for (const material of [shotMaterial, enemyGunMaterial, missileMaterial, enemyMissileMaterial, flareMaterial]) {
+		disposeModel(water.mesh);
+		for (const geometry of [shotGeometry, missileGeometry, flareGeometry, torpedoGeometry]) geometry.dispose();
+		for (const material of [shotMaterial, enemyGunMaterial, missileMaterial, enemyMissileMaterial, flareMaterial, torpedoMaterial]) {
 			material.dispose();
 		}
 		sky.dispose();
+		clearReserveAircraft();
 		for (const pilot of pilots) {
-			pilot.wreckage.clear();
+			pilot.craft.wreckage.clear();
 			pilot.output?.stream.getTracks().forEach((track) => track.stop());
 		}
 		remoteRenderer?.dispose();

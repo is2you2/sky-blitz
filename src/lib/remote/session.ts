@@ -2,19 +2,19 @@ import type { FlightControls } from '../flight/input';
 import { connectEmberModule, type ModuleEvent, type RemoteDescriptor } from './ember-sdk';
 
 export const neutral: FlightControls = {
-	pitch: 0, yaw: 0, roll: 0, throttle: 0, missile: false, flare: false, gamepad: false
+	pitch: 0, yaw: 0, roll: 0, throttle: 0, missile: false, torpedo: false, flare: false, gamepad: false
 };
 
 const descriptor: RemoteDescriptor = {
 	version: 1, id: 'sky-blitz', title: 'Sky Blitz', layout: 'dual-stick', inputSettings: true,
-	display: { mode: 'fixed', scaling: 'integer', pixelated: true },
+	display: { mode: 'adaptive', scaling: 'fit', pixelated: true },
 	controls: [
 		{ id: 'up', label: '기수 내리기' }, { id: 'down', label: '기수 올리기' },
 		{ id: 'left', label: '왼쪽 급선회' }, { id: 'right', label: '오른쪽 급선회' },
 		{ id: 'x', label: '왼쪽 급선회' }, { id: 'y', label: '오른쪽 급선회' },
-		{ id: 'leftX', label: '좌우 급선회' }, { id: 'leftY', label: '피치 반전' }, { id: 'rightX', label: '급선회' },
+		{ id: 'leftX', label: '좌우 급선회' }, { id: 'leftY', label: '기수 내리기·올리기' }, { id: 'rightX', label: '급선회' },
 		{ id: 'r1', label: '가속' }, { id: 'l1', label: '감속' },
-		{ id: 'l2', label: '미사일' }, { id: 'b', label: '플레어' }, { id: 'start', label: '호스트 메뉴 복귀' }
+		{ id: 'l2', label: '미사일' }, { id: 'r2', label: '어뢰' }, { id: 'b', label: '플레어' }, { id: 'start', label: '호스트 메뉴 복귀' }
 	]
 };
 
@@ -25,16 +25,24 @@ const buttonIds = new Set(descriptor.controls.map(({ id }) => id).filter((id) =>
 
 export async function prepareEmberModule(onEvent: (event: ModuleEvent) => void) {
 	const ember = await connectEmberModule();
-	ember.onEvent(onEvent);
+	let configurationUpdates = 0;
+	ember.onEvent((event) => {
+		if (event.type === 'input-configuration' && event.config) configurationUpdates++;
+		onEvent(event);
+	});
 	try {
 		await ember.request('describe', { descriptor });
+		const previousUpdates = configurationUpdates;
+		const { config } = await ember.input.get();
+		if (previousUpdates === configurationUpdates) onEvent({ type: 'input-configuration', config });
 		return ember;
 	} catch (error) {
 		ember.dispose();
 		throw error;
 	}
 }
-type PilotOutput = { stream: MediaStream; close: () => void };
+type Viewport = { width: number; height: number; pixelRatio: number };
+type PilotOutput = { stream: MediaStream; resize: (width: number, height: number) => void; close: () => void };
 type HostRoom = {
 	joinUrls: string[];
 	context: { version: 1; serverOrigin: string; signalingPath: string };
@@ -57,6 +65,14 @@ function parse(data: unknown): Packet | undefined {
 	} catch { return undefined; }
 }
 
+function resizePilot(output: PilotOutput | undefined, viewport: Packet | undefined) {
+	if (!output || !viewport) return;
+	const { width, height } = viewport;
+	if (typeof width !== 'number' || typeof height !== 'number') return;
+	if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1 || width > 32768 || height > 32768) return;
+	output.resize(width, height);
+}
+
 function axis(value: unknown) {
 	return typeof value === 'number' && Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
 }
@@ -76,7 +92,7 @@ function readInput() {
 				if (data.type !== 'state') return;
 				snapshot = {
 					...neutral, pitch: axis(data.pitch), yaw: axis(data.yaw), roll: axis(data.roll),
-					throttle: axis(data.throttle), missile: data.missile === true, flare: data.flare === true
+					throttle: axis(data.throttle), missile: data.missile === true, torpedo: data.torpedo === true, flare: data.flare === true
 				};
 				refreshed = performance.now();
 				return;
@@ -111,7 +127,7 @@ function readInput() {
 				...neutral, pitch: pair('up', 'down') || -stick('leftY'),
 				yaw: pair('left', 'right') || -stick('leftX'),
 				roll: pair('x', 'y') || -stick('rightX'), throttle: pair('r1', 'l1'),
-				missile: down('l2'), flare: down('b')
+				missile: down('l2'), torpedo: down('r2'), flare: down('b')
 			};
 		}
 	};
@@ -120,7 +136,7 @@ function readInput() {
 function combined(a: FlightControls, b: FlightControls): FlightControls {
 	return {
 		...a, pitch: b.pitch || a.pitch, yaw: b.yaw || a.yaw, roll: b.roll || a.roll,
-		throttle: b.throttle || a.throttle, missile: a.missile || b.missile, flare: a.flare || b.flare
+		throttle: b.throttle || a.throttle, missile: a.missile || b.missile, torpedo: a.torpedo || b.torpedo, flare: a.flare || b.flare
 	};
 }
 
@@ -269,6 +285,7 @@ export async function openSkyRoom(
 		if (role === 'controller') controllers.set(slot, peer);
 		else {
 			peer.output = addPilot(slot, () => combined(input.value(), controllers.get(playerSlot)?.input.value() ?? neutral));
+			resizePilot(peer.output, parse(data.viewport));
 			for (const track of peer.output.stream.getTracks()) pc.addTransceiver(track, { direction: 'sendonly', streams: [peer.output.stream] });
 		}
 		const channel = pc.createDataChannel('input', custom ? { ordered: true } : { ordered: false, maxRetransmits: 0 });
@@ -335,8 +352,10 @@ export async function openSkyRoom(
 		});
 		const peer = peers.get(id);
 		if (!peer) return;
-		if (data.type === 'remote-control' && parse(data.control)?.type === 'viewer-ready') {
-			peer.viewerReady = true;
+		if (data.type === 'remote-control') {
+			const control = parse(data.control);
+			if (control?.type === 'viewer-ready') peer.viewerReady = true;
+			if (control?.type === 'viewport') resizePilot(peer.output, control);
 		}
 		if (data.type === 'signal' && data.generation === peer.generation) {
 			const signal = parse(data.signal);
@@ -388,6 +407,7 @@ export function joinSkyRoom(options: {
 	const pc = new RTCPeerConnection();
 	const handleSignal = setSignalHandler(pc);
 	let host = '';
+	let viewport: Viewport | undefined;
 	let generation = 0;
 	let closed = false;
 	let channel: RTCDataChannel | undefined;
@@ -419,7 +439,7 @@ export function joinSkyRoom(options: {
 		if (!event) return;
 		if (event.type === 'rp:joined' && typeof event.hostId === 'string') {
 			host = event.hostId;
-			send({ type: 'join', client: 'sky-blitz', role: options.role === 'controller' ? 'controller' : 'player', code: options.code });
+			send({ type: 'join', client: 'sky-blitz', role: options.role === 'controller' ? 'controller' : 'player', code: options.code, viewport });
 		}
 		if (event.type === 'rp:error' || event.type === 'rp:closed') failed(String(event.message ?? '호스트 방이 닫혔습니다.'));
 		if (event.type !== 'rp:data' || event.from !== host) return;
@@ -447,5 +467,14 @@ export function joinSkyRoom(options: {
 	pc.onconnectionstatechange = () => {
 		if (pc.connectionState === 'failed') failed('WebRTC 연결이 끊겼습니다.');
 	};
-	return { requestPair: () => send({ type: 'pair-request' }), close };
+	return {
+		setViewport(next: Viewport) {
+			if (closed || options.role !== 'pc') return;
+			if (viewport?.width === next.width && viewport.height === next.height && viewport.pixelRatio === next.pixelRatio) return;
+			viewport = next;
+			send({ type: 'remote-control', control: { type: 'viewport', ...next } });
+		},
+		requestPair: () => send({ type: 'pair-request' }),
+		close
+	};
 }

@@ -1,14 +1,20 @@
 import type { Vector3 } from 'three';
 
-type Effect = 'gun' | 'missile' | 'warning' | 'flare' | 'missileHit' | 'waterImpact' | 'groundImpact';
+type Effect = 'gun' | 'missile' | 'warning' | 'lockConfirmed' | 'lowAltitude' | 'flare' | 'missileHit' | 'waterImpact' | 'groundImpact';
 const durationByEffect: Record<Effect, number> = {
-	gun: 0.095, missile: 0.55, warning: 0.625, flare: 0.24, missileHit: 0.38, waterImpact: 0.72, groundImpact: 0.49
+	gun: 0.095, missile: 0.55, warning: 0.625, lockConfirmed: 0.18, lowAltitude: 0.14,
+	flare: 0.24, missileHit: 0.38, waterImpact: 0.72, groundImpact: 0.49
 };
 const volumeByEffect: Record<Effect, number> = {
-	gun: 0.11, missile: 0.32, warning: 0.13, flare: 0.22, missileHit: 0.34, waterImpact: 0.4, groundImpact: 0.44
+	gun: 0.11, missile: 0.32, warning: 0.13, lockConfirmed: 0.1, lowAltitude: 0.2,
+	flare: 0.22, missileHit: 0.34, waterImpact: 0.4, groundImpact: 0.44
 };
+const lowAltitudeFrequency = 440; // A4
 const warningRate = 8;
 const warningFrequency = 440 * 2 ** (14 / 12); // B5
+const lockFrequency = 440 * 2 ** (13 / 12); // A♯5
+const lockPulseLength = 0.06;
+const lockPulseSpacing = 0.09;
 type Listener = { position: Vector3; output: AudioNode };
 
 export function createFlightAudio(localPosition: Vector3) {
@@ -54,6 +60,13 @@ export function createFlightAudio(localPosition: Vector3) {
 				const thud = Math.sin(Math.PI * 2 * (68 * t - 35 * t * t)) * Math.exp(-12 * t);
 				const scrape = noise * 1.2 * envelope * (0.74 + 0.26 * Math.sin(t * 66));
 				data[index] = thud * 0.75 + scrape + white * Math.exp(-45 * t) * 0.25;
+			} else if (effect === 'lockConfirmed') {
+				const pulse = t < lockPulseSpacing ? t : t - lockPulseSpacing;
+				const gate = Math.max(0, Math.min(1, pulse / 0.004, (lockPulseLength - pulse) / 0.01));
+				data[index] = Math.sin(2 * Math.PI * lockFrequency * pulse) * gate;
+			} else if (effect === 'lowAltitude') {
+				const gate = Math.max(0, Math.min(1, t / 0.008, (duration - t) / 0.025));
+				data[index] = Math.sin(2 * Math.PI * lowAltitudeFrequency * t) * gate;
 			} else {
 				const pulse = t % (1 / warningRate);
 				const gate = Math.min(1, pulse / 0.007) * Math.max(0, Math.min(1, (0.042 - pulse) / 0.018));
@@ -64,13 +77,13 @@ export function createFlightAudio(localPosition: Vector3) {
 		return wave;
 	}
 
-	function play(effect: Effect, position?: Vector3, slot?: number) {
+	function play(effect: Effect, position?: Vector3, slot?: number, intensity = 1) {
 		const ctx = context;
 		if (ctx?.state !== 'running') return;
 		const routes = [...listeners].flatMap(([id, listener]) => {
 			if (slot !== undefined && slot !== id) return [];
 			const distance = position ? listener.position.distanceTo(position) : 0;
-			const volume = Math.max(0, 1 - distance / 420) * volumeByEffect[effect];
+			const volume = Math.max(0, 1 - distance / 420) * volumeByEffect[effect] * intensity;
 			return volume > 0 ? [{ listener, volume }] : [];
 		});
 		if (!routes.length) return;
@@ -98,6 +111,10 @@ export function createFlightAudio(localPosition: Vector3) {
 			if (!destination) return;
 			listeners.set(slot, { position, output: destination });
 			for (const track of destination.stream.getAudioTracks()) stream.addTrack(track);
+		},
+		setPosition(slot: number, position: Vector3) {
+			const listener = listeners.get(slot);
+			if (listener) listener.position = position;
 		},
 		removeRemote(slot: number) { listeners.delete(slot); },
 		dispose() { listeners.clear(); void context?.close().catch(() => {}); }

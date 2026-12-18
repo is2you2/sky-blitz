@@ -1,0 +1,81 @@
+:root {
+	--ui-ink: #0b1b25;
+	--ui-panel: #112b36;
+	--ui-raised: #1d3b46;
+	--ui-line: #436b73;
+	--ui-teal: #a9edd9;
+	--ui-text: #fff1cf;
+	--ui-muted: #abc4c3;
+	--ui-gold: #ffcf87;
+	--ui-font: ui-monospace, "D2Coding", "Malgun Gothic", monospace;
+}
+
+body { margin: 0; background: var(--ui-ink); color: var(--ui-text); font-family: var(--ui-font); }
+
+.pixel-panel {
+	box-sizing: border-box;
+	background: var(--ui-panel);
+	color: var(--ui-text);
+	border: 2px solid var(--ui-line);
+	border-top-color: var(--ui-teal);
+	box-shadow: 0 0 0 2px var(--ui-ink), 4px 6px 0 2px #07131dbd;
+}
+
+.pixel-button {
+	box-sizing: border-box;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-height: 40px;
+	padding: .55rem .85rem .66rem;
+	border: 2px solid var(--ui-line);
+	border-top-color: #7aabae;
+	border-radius: 0;
+	background: var(--ui-raised);
+	box-shadow: inset 0 -3px #0c2431, 2px 3px 0 var(--ui-ink);
+	color: var(--ui-text);
+	font: 700 .84rem/1.25 var(--ui-font);
+	text-decoration: none;
+	text-align: center;
+	cursor: pointer;
+}
+
+.pixel-button:not(:disabled):hover, .pixel-button.pressed {
+	background: #2d5661;
+	border-color: var(--ui-teal);
+}
+
+.pixel-button:focus-visible, .pixel-link:focus-visible {
+	outline: 2px dashed var(--ui-gold);
+	outline-offset: 3px;
+}
+
+.pixel-button:disabled { opacity: .56; cursor: default; }
+
+.pixel-button--primary {
+	background: var(--ui-gold);
+	border-color: #c18751;
+	border-top-color: #ffebbc;
+	color: var(--ui-ink);
+	box-shadow: inset 0 -3px #d18b55, 2px 3px 0 var(--ui-ink);
+}
+
+.pixel-button--primary:not(:disabled):hover { background: #ffe4b2; border-color: #fff2cc; }
+
+.pixel-link {
+	color: var(--ui-teal);
+	text-decoration: underline;
+	text-underline-offset: .25em;
+	overflow-wrap: anywhere;
+}
+
+.pixel-link:hover { color: var(--ui-text); }
+
+.pixel-heading {
+	margin: 0;
+	padding-bottom: .7rem;
+	border-bottom: 2px solid var(--ui-line);
+	color: var(--ui-gold);
+	font-size: clamp(1.05rem, 3.8vw, 1.35rem);
+	text-shadow: 2px 2px var(--ui-ink);
+}

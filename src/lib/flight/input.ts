@@ -10,25 +10,40 @@ export type FlightBindings = {
 	padIndex: number;
 };
 
+const flightButtons = ['up', 'down', 'left', 'right', 'x', 'y', 'r1', 'l1', 'l2', 'r2', 'b', 'start'];
+
+function connectedGamepads(index: number, allowNonstandard: boolean) {
+	if (!document.hasFocus() || document.hidden) return [];
+	try {
+		return Array.from(navigator.getGamepads?.() ?? []).filter(
+			(pad): pad is Gamepad => Boolean(pad?.connected && (index < 0 || pad.index === index)
+				&& (allowNonstandard || pad.mapping === 'standard'))
+		);
+	} catch {
+		return [];
+	}
+}
+
 export function bindFlightInput(restart: () => void) {
 	const keys = new Set<string>();
 	const bindings = new Set([
 		'KeyW', 'KeyS', 'ArrowUp', 'ArrowDown', 'KeyA', 'KeyD', 'KeyQ', 'KeyE', 'ShiftLeft', 'ControlLeft',
-		'KeyR', 'KeyF', 'KeyC'
+		'KeyR', 'KeyF', 'KeyG', 'KeyC'
 	]);
 	let restartPressed = false;
 	let configuration: FlightBindings | undefined;
 	let suspended = false;
-	const idle = { pitch: 0, yaw: 0, roll: 0, throttle: 0, missile: false, flare: false, gamepad: false };
+	const idle = { pitch: 0, yaw: 0, roll: 0, throttle: 0, missile: false, torpedo: false, flare: false, gamepad: false };
 
 	function menuKey() {
 		return configuration ? configuration.keys.start : 'KeyR';
 	}
 
 	function keyDown(event: KeyboardEvent) {
-		if (event.defaultPrevented) return;
-		if (event.target instanceof HTMLElement && event.target.closest('button, input')) return;
-		if (suspended || !(event.code === menuKey() || (configuration ? Object.values(configuration.keys).includes(event.code) : bindings.has(event.code)))) return;
+		if (suspended || document.hidden || event.defaultPrevented || event.isComposing) return;
+		if (event.target instanceof HTMLElement && event.target.closest('button, input, textarea, select, [contenteditable]')) return;
+		const mapped = configuration ? flightButtons.some((id) => configuration?.keys[id] === event.code) : bindings.has(event.code);
+		if (!mapped) return;
 		event.preventDefault();
 		keys.add(event.code);
 		if (event.code === menuKey() && !event.repeat) restart();
@@ -50,15 +65,14 @@ export function bindFlightInput(restart: () => void) {
 	return {
 		read() {
 			if (suspended) return idle;
-			const padIndex = configuration?.padIndex ?? -1;
-			const pads = document.hasFocus() ? Array.from(navigator.getGamepads?.() ?? []).filter(
-				(pad): pad is Gamepad => Boolean(pad?.connected && (padIndex >= 0 ? pad.index === padIndex : configuration || pad.mapping === 'standard'))
-			) : [];
+			const pads = connectedGamepads(configuration?.padIndex ?? -1, Boolean(configuration));
 			if (!configuration) pads.splice(1);
-			const button = (index: number) => Math.max(0, ...pads.map((pad) => pad.buttons[index]?.value ?? 0));
-			const mappedButton = (id: string, fallback: number) => button(configuration?.pads[id] ?? fallback);
+			const button = (index: number | undefined) =>
+				index === undefined ? 0 : Math.max(0, ...pads.map((pad) => pad.buttons[index]?.value ?? 0));
+			const mappedButton = (id: string, fallback: number) => button(configuration ? configuration.pads[id] : fallback);
 			const mappedAxis = (id: string, fallback: number) => {
-				const index = configuration?.axes[id] ?? fallback;
+				const index = configuration ? configuration.axes[id] : fallback;
+				if (index === undefined) return 0;
 				let strongest = 0;
 				for (const pad of pads) {
 					const value = pad.axes[index] ?? 0;
@@ -66,7 +80,7 @@ export function bindFlightInput(restart: () => void) {
 				}
 				return deadZone(strongest);
 			};
-			const key = (id: string, fallback: string) => keys.has(configuration?.keys[id] ?? fallback);
+			const key = (id: string, fallback: string) => keys.has(configuration ? configuration.keys[id] : fallback);
 			const digital = (id: string, fallback: string) =>
 				key(id, fallback) || Boolean(configuration && button(configuration.pads[id]) > 0.5);
 			const pitchUp = digital('up', 'KeyW') || (!configuration && keys.has('ArrowUp'));
@@ -81,6 +95,7 @@ export function bindFlightInput(restart: () => void) {
 				roll: (Number(digital('x', 'KeyQ')) - Number(digital('y', 'KeyE'))) || -mappedAxis('rightX', 2),
 				throttle: (Number(key('r1', 'ShiftLeft')) - Number(key('l1', 'ControlLeft'))) || mappedButton('r1', 5) - mappedButton('l1', 4),
 				missile: key('l2', 'KeyF') || mappedButton('l2', 6) > 0.5,
+				torpedo: key('r2', 'KeyG') || mappedButton('r2', 7) > 0.5,
 				flare: key('b', 'KeyC') || mappedButton('b', 1) > 0.5,
 				gamepad: pads.length > 0
 			};

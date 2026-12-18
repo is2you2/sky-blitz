@@ -17,9 +17,14 @@ export const missile = {
 	lockRange: 585,
 	lockDot: Math.cos(Math.PI / 10),
 	lockTime: 0.35,
-	interval: 1.4,
+	capacity: 2,
+	reloadTime: 2.8,
 	damage: 50,
 	hitSmokeDuration: 2.5
+};
+export const torpedo = {
+	speed: 29, dropSpeed: 65, waterline: 0.7, lifetime: 24, capacity: 2,
+	reloadTime: missile.reloadTime, damage: missile.damage
 };
 export const flare = { activeTime: 0.85, interval: 5 };
 

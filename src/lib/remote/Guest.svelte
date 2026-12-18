@@ -17,7 +17,7 @@
 	let buttons = $state(new Set<string>());
 	const actions = [
 		['accelerate', '가속'], ['brake', '감속'],
-		['missile', '미사일'], ['flare', '플레어']
+		['missile', '미사일'], ['torpedo', '어뢰'], ['flare', '플레어']
 	];
 
 	function reset() {
@@ -63,7 +63,7 @@
 		const read = () => input?.read() ?? {
 			...neutral, pitch: -left.y, yaw: -left.x, roll: -roll,
 			throttle: Number(buttons.has('accelerate')) - Number(buttons.has('brake')),
-			missile: buttons.has('missile'), flare: buttons.has('flare')
+			missile: buttons.has('missile'), torpedo: buttons.has('torpedo'), flare: buttons.has('flare')
 		};
 		try {
 			session = joinSkyRoom({
@@ -74,9 +74,20 @@
 				pair: (link) => { pairing = link; }
 			});
 		} catch (error) { message = error instanceof Error ? error.message : String(error); }
+		const updateViewport = () => {
+			if (!video) return;
+			const { width, height } = video.getBoundingClientRect();
+			if (width >= 1 && height >= 1) session?.setViewport({ width, height, pixelRatio: window.devicePixelRatio });
+		};
+		const observer = video ? new ResizeObserver(updateViewport) : undefined;
+		if (video) observer?.observe(video);
+		updateViewport();
+		window.addEventListener('resize', updateViewport);
 		window.addEventListener('blur', reset);
 		document.addEventListener('visibilitychange', reset);
 		return () => {
+			observer?.disconnect();
+			window.removeEventListener('resize', updateViewport);
 			window.removeEventListener('blur', reset);
 			document.removeEventListener('visibilitychange', reset);
 			session?.close();
@@ -86,19 +97,19 @@
 	});
 </script>
 
-<main>
+<main class:viewer={role === 'pc'}>
 	<header>
 		<strong>{role === 'pc' ? 'Sky Blitz · 원격 플레이' : 'Sky Blitz · PC용 컨트롤러'}</strong>
 		<span role="status">{message}</span>
 		{#if role === 'pc' && connected}
-			<button onclick={() => { soundOn = !soundOn; void video?.play().catch(() => {}); }}>{soundOn ? '소리 끄기' : '소리 켜기'}</button>
-			<button onclick={() => session?.requestPair()}>모바일을 컨트롤러로 연결</button>
+			<button class="pixel-button" onclick={() => { soundOn = !soundOn; void video?.play().catch(() => {}); }}>{soundOn ? '소리 끄기' : '소리 켜기'}</button>
+			<button class="pixel-button" onclick={() => session?.requestPair()}>모바일을 컨트롤러로 연결</button>
 		{/if}
 	</header>
 	{#if role === 'pc'}
 		<!-- svelte-ignore a11y_media_has_caption -->
 		<video bind:this={video} autoplay muted={!soundOn} playsinline tabindex="0" aria-label="원격 비행 화면"></video>
-		{#if pairing}<aside><Invite title="PC용 모바일 컨트롤러 · 2분" url={pairing} /><button onclick={() => pairing = ''}>닫기</button></aside>{/if}
+		{#if pairing}<aside class="pixel-panel"><Invite title="PC용 모바일 컨트롤러 · 2분" url={pairing} /><button class="pixel-button" onclick={() => pairing = ''}>닫기</button></aside>{/if}
 	{:else if connected}
 		<div class="pad">
 			<div class="stick" role="group" aria-label="방향 스틱"
@@ -111,28 +122,41 @@
 				onlostpointercapture={(e) => stick(e, 'right')}>급선회</div>
 			<div class="actions">
 				{#each actions as [id, label] (id)}
-					<button class:pressed={buttons.has(id)} onpointerdown={(e) => button(e, id)}
+					<button class="pixel-button" class:pressed={buttons.has(id)} onpointerdown={(e) => button(e, id)}
 						onpointerup={(e) => button(e, id)} onpointercancel={(e) => button(e, id)}
 						onlostpointercapture={(e) => button(e, id)}>{label}</button>
 				{/each}
 			</div>
 		</div>
 	{/if}
-	{#if !connected}<a href={role === 'pc' ? '' : location.pathname}> {role === 'pc' ? '다시 연결' : '나가기'} </a>{/if}
+	{#if !connected}<a class="pixel-link" href={role === 'pc' ? '' : location.pathname}> {role === 'pc' ? '다시 연결' : '나가기'} </a>{/if}
 </main>
 
 <style>
-	main { min-height: 100dvh; background: #12282f; color: #f2f5f0; }
-	header { display: flex; flex-wrap: wrap; align-items: center; gap: .7rem 1rem; padding: .85rem; }
-	header span { color: #a7faed; }
-	button { color: inherit; background: #234854; border: 1px solid #65929b; border-radius: .4rem; padding: .55rem .7rem; font: inherit; cursor: pointer; touch-action: none; }
-	video { display: block; width: 100%; max-height: calc(100dvh - 4.5rem); background: #09181c; object-fit: contain; image-rendering: pixelated; }
-	aside { position: absolute; top: 4rem; right: .75rem; padding: .8rem; background: #12282f; border: 1px solid #65929b; }
-	aside button { margin-top: .5rem; }
-	.pad { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; max-width: 40rem; margin: auto; padding: .85rem; user-select: none; }
-	.stick { display: grid; place-items: center; width: min(100%, 25vh, 10rem); aspect-ratio: 1; justify-self: center; border: 2px solid #65929b; border-radius: 50%; background: #234854; touch-action: none; }
-	.actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; justify-content: center; gap: .45rem; }
+	main { min-height: 100dvh; background: var(--ui-ink); color: var(--ui-text); }
+	header { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem .85rem; padding: .7rem .9rem; background: var(--ui-panel); border-bottom: 2px solid var(--ui-line); }
+	header strong { color: var(--ui-gold); }
+	header span { color: var(--ui-teal); font-size: .82rem; }
+	button { touch-action: none; }
+	.viewer { display: flex; flex-direction: column; height: 100dvh; }
+	video { display: block; flex: 1 1 0; min-height: 0; width: 100%; background: var(--ui-ink); object-fit: contain; image-rendering: pixelated; }
+	aside { position: absolute; top: 4rem; right: .75rem; max-width: calc(100vw - 1.5rem); padding: .8rem; }
+	aside button { margin-top: .55rem; }
+	.pad { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; max-width: 40rem; margin: auto; padding: 1rem; user-select: none; }
+	.stick {
+		display: grid;
+		place-items: center;
+		width: min(100%, 25vh, 10rem);
+		aspect-ratio: 1;
+		justify-self: center;
+		border: 2px solid var(--ui-line);
+		border-top-color: var(--ui-teal);
+		background: radial-gradient(closest-side, var(--ui-raised) 58%, transparent 59%), var(--ui-panel);
+		box-shadow: inset 0 0 0 4px var(--ui-ink), 3px 4px var(--ui-ink);
+		color: var(--ui-gold);
+		touch-action: none;
+	}
+	.actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; justify-content: center; gap: .55rem; }
 	.actions button { min-height: 48px; }
-	.pressed { background: #39778a; }
-	a { color: #a7faed; margin: .85rem; }
+	main > a { margin: .85rem; }
 </style>

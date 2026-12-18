@@ -24,6 +24,10 @@ export type RemoteDescriptor = {
 };
 
 type EmberModule = {
+	input: {
+		get(): Promise<{ buttons: string[]; axes: string[]; config: FlightBindings }>;
+		open(): Promise<boolean>;
+	};
 	request<T = unknown>(method: string, params?: unknown): Promise<T>;
 	onEvent(handler: (event: ModuleEvent) => void): () => void;
 	send(peerId: string, data: unknown): boolean;
