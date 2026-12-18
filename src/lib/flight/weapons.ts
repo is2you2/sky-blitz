@@ -1,16 +1,25 @@
 import { Vector3 } from 'three';
 
-export const gun = { speed: 330, lifetime: 1.65, spread: 0.009, interval: 0.13, autoRange: 320, autoDot: Math.cos(Math.PI / 30), damage: 12, enemyDamage: 9 };
+export const gun = {
+	speed: 195,
+	lifetime: 2.8,
+	spread: 0.009,
+	interval: 1 / 8,
+	autoRange: 320,
+	autoDot: Math.cos(Math.PI / 30),
+	damage: 2
+};
 export const missile = {
-	speed: 235,
+	speed: 170,
+	smokeInterval: 1 / 30,
 	lifetime: 4,
 	turnRate: 2.7,
 	lockRange: 585,
 	lockDot: Math.cos(Math.PI / 10),
 	lockTime: 0.35,
 	interval: 1.4,
-	damage: 55,
-	enemyDamage: 36
+	damage: 50,
+	hitSmokeDuration: 2.5
 };
 export const flare = { activeTime: 0.85, interval: 5 };
 

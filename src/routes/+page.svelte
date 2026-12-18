@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
 	import { asset } from '$app/paths';
+	import type { FlightBindings } from '#lib/flight/input.ts';
+	import ControlGuide from '#lib/flight/ControlGuide.svelte';
 	import { startTraining, type FlightStatus } from '#lib/flight/training.ts';
 
 	import Guest from '#lib/remote/Guest.svelte';
@@ -15,9 +17,11 @@
 	let roomMessage = $state('');
 	let pairing = $state('');
 	let mounted = false;
+	const inputOverlays = new Set<string>();
 	let emberSession: ReturnType<typeof prepareEmberModule> | undefined;
 	let closing = $state(false);
-	let emberBindings = $state(false);
+	let emberBindings = $state<FlightBindings>();
+	let controlsOpen = $state(false);
 	let status = $state<FlightStatus>();
 	let error = $state('');
 	let training: ReturnType<typeof startTraining> | undefined;
@@ -43,10 +47,19 @@
 			if (!mounted) return;
 			if (event.type === 'input-configuration' && event.config) {
 				training?.configureInput(event.config);
-				emberBindings = true;
+				emberBindings = event.config;
 			}
-			if (event.type === 'input-settings') training?.suspendInput(event.open === true);
+			if (event.type === 'input-settings' || event.type === 'chat-focus') {
+				if (event.open) inputOverlays.add(event.type);
+				else inputOverlays.delete(event.type);
+				training?.suspendInput(inputOverlays.size > 0);
+			}
 		}).catch((error) => { emberSession = undefined; throw error; });
+	}
+
+	function startGame() {
+		training?.startEncounter();
+		canvas?.focus({ preventScroll: true });
 	}
 
 	async function startRoom() {
@@ -111,56 +124,22 @@
 {:else if mode === 'host'}
 <main>
 	<canvas bind:this={canvas} tabindex="0" aria-label="Sky Blitz 3D 비행 훈련 화면"></canvas>
-	<header>
-		<div>
-			<p class="eyebrow">비행 훈련</p>
-			<h1>SKY BLITZ</h1>
-		</div>
-		{#if status && !error}
-			<dl>
-				<div><dt>기체</dt><dd data-testid="health">{status.health}%</dd></div>
-				<div><dt>속도</dt><dd>{status.speed} <small>m/s</small></dd></div>
-				<div><dt>고도</dt><dd>{status.altitude} <small>m</small></dd></div>
-				<div><dt>남은 표적</dt><dd data-testid="targets">{status.remaining}</dd></div>
-			</dl>
-		{/if}
-	</header>
-
-	{#if status && !error}
-		{#if status.aim}
-			<div class="reticle" style:left={`${status.aim.x}%`} style:top={`${status.aim.y}%`} aria-hidden="true"><span></span></div>
-		{/if}
-		{#if status.marker && status.state === 'flying'}
-			<div class="target-marker" class:locked={status.lock === 'locked'}
-				style:left={`${status.marker.x}%`} style:top={`${status.marker.y}%`} aria-hidden="true"><span data-testid="target-health">{status.targetHealth}%</span></div>
-		{/if}
-		<div class="weapons">
-			<span>기관총 자동 사격</span>
-			<span data-testid="lock">{status.lock === 'locked' ? '락온 완료' : status.lock === 'acquiring' ? '락온 중' : '표적 탐색'}</span>
-			<span data-testid="missiles">{status.missileWait > 0 ? `미사일 재장전 ${status.missileWait.toFixed(1)}초` : '미사일 준비'}</span>
-			<span data-testid="flares">{status.flareWait > 0 ? `플레어 재사용 ${status.flareWait.toFixed(1)}초` : '플레어 준비'}</span>
-		</div>
-		{#if status.incoming && status.state === 'flying'}
-			<div class="warning" role="status">적 미사일 접근</div>
-		{/if}
-	{/if}
-
-	{#if error || status?.state !== 'flying'}
-		<div class="notice" role="status">
-			{#if error}
-				{error}
-			{:else if !status}
-				훈련 장비 준비 중
-			{:else if status.state === 'ready'}
-				조종하거나 무장을 사용하면 훈련을 시작합니다
-			{:else if status.state === 'crashed'}
-				기체 추락 · R 또는 START로 재시작
-			{:else if status.state === 'destroyed'}
-				기체 격추 · R 또는 START로 재시작
+	{#if (status?.state === 'ready' || status?.state === 'returning') && !error}
+		<div class="main-menu">
+			{#if controlsOpen}
+				<ControlGuide {embedded} bindings={emberBindings} back={() => { controlsOpen = false; }} />
 			{:else}
-				표적 전부 격파 · R 또는 START로 재시작
+				<section aria-label="메인 메뉴">
+					<h1>Sky Blitz</h1>
+					<button disabled={!status.canStart} onclick={startGame}>게임 시작</button>
+					<button onclick={() => { controlsOpen = true; }}>조작 정보</button>
+				</section>
 			{/if}
 		</div>
+	{:else if error || !status}
+		<div class="notice" role="status">{error || '훈련 장비 준비 중'}</div>
+	{:else if status.state === 'crashed' || status.state === 'complete'}
+		<button class="return-button" onclick={() => training?.restart()}>메인 메뉴로</button>
 	{/if}
 
 	{#if status && !error}
@@ -183,39 +162,23 @@
 			{#if roomMessage}<p role="status">{roomMessage}</p>{/if}
 		</details>
 	{/if}
-	<footer>
-		<div>
-			<p><strong>키보드</strong> {emberBindings ? 'Ember 키 설정 사용 · R 재시작' : 'WASD 방향 · Q/E 급선회 · Shift/Ctrl 속도 · F 미사일 · C 플레어 · R 재시작'}</p>
-			<p><strong>{status?.gamepad ? '게임패드 연결됨' : '게임패드'}</strong> 왼쪽 스틱 방향 · 오른쪽 스틱 좌우 급선회 · LB/RB 속도 · LT 미사일 · B/○ 플레어 · START 재시작</p>
-		</div>
-	</footer>
 </main>
 {/if}
 
 <style>
 	:global(body) { margin: 0; background: #12282f; font-family: system-ui, sans-serif; }
 	main { position: relative; height: 100dvh; overflow: hidden; color: #f2f5f0; }
-	canvas { display: block; width: 100%; height: 100%; outline: none; }
-	header, footer { position: absolute; inset-inline: 0; padding: 1.4rem clamp(1rem, 3vw, 3rem); pointer-events: none; }
-	header { top: 0; display: flex; justify-content: space-between; gap: 1rem; align-items: start; background: linear-gradient(#10232cc9, transparent); }
-	footer { bottom: 0; background: linear-gradient(transparent, #10232ce8); }
-	h1 { font-size: clamp(1.65rem, 4vw, 3rem); line-height: 1; margin: 0.25rem 0 0; font-weight: 850; letter-spacing: -0.06em; }
+	canvas { display: block; width: 100%; height: 100%; outline: none; image-rendering: pixelated; }
 	p { margin: 0.35rem 0; }
-	.eyebrow, dt { font-size: 0.75rem; font-weight: 700; color: #ffdc9d; }
-	dl { display: flex; gap: clamp(0.75rem, 3vw, 2.4rem); margin: 0; }
-	dd { margin: 0.2rem 0 0; font-weight: 750; font-variant-numeric: tabular-nums; }
 	small { font-size: 0.65rem; }
-	footer p { font-size: 0.78rem; line-height: 1.5; }
-	footer strong { color: #ffdc9d; margin-right: 0.45rem; }
+	.main-menu { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: .9rem; background: linear-gradient(90deg, #10232c55, #10232c95, #10232c55); pointer-events: none; }
+	.main-menu > section { display: grid; justify-items: center; gap: .65rem; }
+	.main-menu h1 { margin: 0; font-size: clamp(3rem, 9vw, 6rem); line-height: 1; font-weight: 850; letter-spacing: -.055em; text-shadow: 0 4px #10232c; }
+	.main-menu > section > button, .return-button { pointer-events: auto; min-width: 10rem; padding: .74rem 1rem; background: #ffdc9d; border: 2px solid #ffedc9; color: #10232c; font: 750 1rem system-ui; cursor: pointer; }
+	.main-menu button:disabled { opacity: .55; cursor: default; }
+	.main-menu button:not(:disabled):hover, .main-menu button:focus-visible { background: #fff0cf; }
+	.return-button { position: absolute; top: 48%; left: 50%; transform: translateX(-50%); }
 	.notice { position: absolute; top: 38%; left: 50%; transform: translate(-50%, -50%); width: max-content; max-width: 80%; padding: 0.7rem 1rem; text-align: center; background: #112b35e8; border: 1px solid #f5dbac70; pointer-events: none; }
-	.reticle { position: absolute; width: 26px; height: 26px; transform: translate(-50%, -50%); border: 1px solid #fff4d88c; border-radius: 50%; box-shadow: 0 0 3px #193b41; display: grid; place-items: center; pointer-events: none; }
-	.reticle span { width: 3px; height: 3px; border-radius: 50%; background: #ffdfa0; }
-	.target-marker { position: absolute; width: 30px; height: 30px; transform: translate(-50%, -50%) rotate(45deg); border: 2px dashed #ffdb8f; pointer-events: none; }
-	.target-marker span { position: absolute; left: 100%; bottom: 100%; transform: rotate(-45deg); font-size: .75rem; color: #fff4d8; text-shadow: 0 1px 3px #10232c; }
-	.target-marker.locked { border-style: solid; border-color: #a7faed; }
-	.weapons, .warning { position: absolute; left: 50%; transform: translateX(-50%); pointer-events: none; }
-	.weapons { bottom: 6rem; display: grid; gap: 0.2rem; color: #f3fff9; text-align: center; font-size: 0.75rem; font-weight: 750; text-shadow: 0 1px 4px #10232c, 0 1px 2px #10232c; }
-	.warning { top: 26%; padding: 0.35rem 0.65rem; color: #ffddd6; background: #641f24; border: 1px solid #ffa08c; font-weight: 800; }
 	.online { position: absolute; z-index: 2; top: 5.5rem; right: .8rem; max-width: min(18rem, 82vw); max-height: 70vh; overflow: auto; padding: .55rem .7rem; background: #10232ce8; border: 1px solid #65929b; border-radius: .4rem; }
 	.online summary { cursor: pointer; }
 	.online button { color: inherit; background: #234854; border: 1px solid #65929b; border-radius: .4rem; padding: .45rem .6rem; font: inherit; cursor: pointer; }

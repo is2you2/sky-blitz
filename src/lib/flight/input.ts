@@ -13,7 +13,7 @@ export type FlightBindings = {
 export function bindFlightInput(restart: () => void) {
 	const keys = new Set<string>();
 	const bindings = new Set([
-		'KeyW', 'KeyS', 'KeyA', 'KeyD', 'KeyQ', 'KeyE', 'ShiftLeft', 'ControlLeft',
+		'KeyW', 'KeyS', 'ArrowUp', 'ArrowDown', 'KeyA', 'KeyD', 'KeyQ', 'KeyE', 'ShiftLeft', 'ControlLeft',
 		'KeyR', 'KeyF', 'KeyC'
 	]);
 	let restartPressed = false;
@@ -21,12 +21,17 @@ export function bindFlightInput(restart: () => void) {
 	let suspended = false;
 	const idle = { pitch: 0, yaw: 0, roll: 0, throttle: 0, missile: false, flare: false, gamepad: false };
 
+	function menuKey() {
+		return configuration ? configuration.keys.start : 'KeyR';
+	}
+
 	function keyDown(event: KeyboardEvent) {
+		if (event.defaultPrevented) return;
 		if (event.target instanceof HTMLElement && event.target.closest('button, input')) return;
-		if (suspended || !(event.code === 'KeyR' || (configuration ? Object.values(configuration.keys).includes(event.code) : bindings.has(event.code)))) return;
+		if (suspended || !(event.code === menuKey() || (configuration ? Object.values(configuration.keys).includes(event.code) : bindings.has(event.code)))) return;
 		event.preventDefault();
 		keys.add(event.code);
-		if (event.code === 'KeyR' && !event.repeat) restart();
+		if (event.code === menuKey() && !event.repeat) restart();
 	}
 
 	function keyUp(event: KeyboardEvent) {
@@ -45,27 +50,39 @@ export function bindFlightInput(restart: () => void) {
 	return {
 		read() {
 			if (suspended) return idle;
-			const pad = document.hasFocus()
-				? Array.from(navigator.getGamepads?.() ?? []).find((item) => item?.connected && (configuration?.padIndex === undefined || configuration.padIndex < 0 ? item.mapping === 'standard' : item.index === configuration.padIndex))
-				: undefined;
-			const button = (index: number) => pad?.buttons[index]?.value ?? 0;
+			const padIndex = configuration?.padIndex ?? -1;
+			const pads = document.hasFocus() ? Array.from(navigator.getGamepads?.() ?? []).filter(
+				(pad): pad is Gamepad => Boolean(pad?.connected && (padIndex >= 0 ? pad.index === padIndex : configuration || pad.mapping === 'standard'))
+			) : [];
+			if (!configuration) pads.splice(1);
+			const button = (index: number) => Math.max(0, ...pads.map((pad) => pad.buttons[index]?.value ?? 0));
 			const mappedButton = (id: string, fallback: number) => button(configuration?.pads[id] ?? fallback);
-			const mappedAxis = (id: string, fallback: number) => deadZone(pad?.axes[configuration?.axes[id] ?? fallback]);
+			const mappedAxis = (id: string, fallback: number) => {
+				const index = configuration?.axes[id] ?? fallback;
+				let strongest = 0;
+				for (const pad of pads) {
+					const value = pad.axes[index] ?? 0;
+					if (Math.abs(value) > Math.abs(strongest)) strongest = value;
+				}
+				return deadZone(strongest);
+			};
 			const key = (id: string, fallback: string) => keys.has(configuration?.keys[id] ?? fallback);
 			const digital = (id: string, fallback: string) =>
-				key(id, fallback) || Boolean(configuration && (pad?.buttons[configuration.pads[id]]?.value ?? 0) > 0.5);
-			const wantsRestart = button(9) > 0.5;
+				key(id, fallback) || Boolean(configuration && button(configuration.pads[id]) > 0.5);
+			const pitchUp = digital('up', 'KeyW') || (!configuration && keys.has('ArrowUp'));
+			const pitchDown = digital('down', 'KeyS') || (!configuration && keys.has('ArrowDown'));
+			const wantsRestart = (configuration ? button(configuration.pads.start) : button(9)) > 0.5;
 			if (wantsRestart && !restartPressed) restart();
 			restartPressed = wantsRestart;
 
 			return {
-				pitch: (Number(digital('up', 'KeyW')) - Number(digital('down', 'KeyS'))) || -mappedAxis('leftY', 1),
+				pitch: (Number(pitchUp) - Number(pitchDown)) || -mappedAxis('leftY', 1),
 				yaw: (Number(digital('left', 'KeyA')) - Number(digital('right', 'KeyD'))) || -mappedAxis('leftX', 0),
 				roll: (Number(digital('x', 'KeyQ')) - Number(digital('y', 'KeyE'))) || -mappedAxis('rightX', 2),
 				throttle: (Number(key('r1', 'ShiftLeft')) - Number(key('l1', 'ControlLeft'))) || mappedButton('r1', 5) - mappedButton('l1', 4),
 				missile: key('l2', 'KeyF') || mappedButton('l2', 6) > 0.5,
 				flare: key('b', 'KeyC') || mappedButton('b', 1) > 0.5,
-				gamepad: Boolean(pad)
+				gamepad: pads.length > 0
 			};
 		},
 		reset: clear,

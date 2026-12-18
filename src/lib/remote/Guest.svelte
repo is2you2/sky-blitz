@@ -5,6 +5,7 @@
 	import Invite from './Invite.svelte';
 
 	let { role }: { role: 'pc' | 'controller' } = $props();
+	let soundOn = $state(false);
 	let video = $state<HTMLVideoElement>();
 	let message = $state('Ember 연결 중');
 	let connected = $state(false);
@@ -90,12 +91,13 @@
 		<strong>{role === 'pc' ? 'Sky Blitz · 원격 플레이' : 'Sky Blitz · PC용 컨트롤러'}</strong>
 		<span role="status">{message}</span>
 		{#if role === 'pc' && connected}
+			<button onclick={() => { soundOn = !soundOn; void video?.play().catch(() => {}); }}>{soundOn ? '소리 끄기' : '소리 켜기'}</button>
 			<button onclick={() => session?.requestPair()}>모바일을 컨트롤러로 연결</button>
 		{/if}
 	</header>
 	{#if role === 'pc'}
 		<!-- svelte-ignore a11y_media_has_caption -->
-		<video bind:this={video} autoplay muted playsinline tabindex="0" aria-label="원격 비행 화면"></video>
+		<video bind:this={video} autoplay muted={!soundOn} playsinline tabindex="0" aria-label="원격 비행 화면"></video>
 		{#if pairing}<aside><Invite title="PC용 모바일 컨트롤러 · 2분" url={pairing} /><button onclick={() => pairing = ''}>닫기</button></aside>{/if}
 	{:else if connected}
 		<div class="pad">
@@ -124,7 +126,7 @@
 	header { display: flex; flex-wrap: wrap; align-items: center; gap: .7rem 1rem; padding: .85rem; }
 	header span { color: #a7faed; }
 	button { color: inherit; background: #234854; border: 1px solid #65929b; border-radius: .4rem; padding: .55rem .7rem; font: inherit; cursor: pointer; touch-action: none; }
-	video { display: block; width: 100%; max-height: calc(100dvh - 4.5rem); background: #09181c; object-fit: contain; }
+	video { display: block; width: 100%; max-height: calc(100dvh - 4.5rem); background: #09181c; object-fit: contain; image-rendering: pixelated; }
 	aside { position: absolute; top: 4rem; right: .75rem; padding: .8rem; background: #12282f; border: 1px solid #65929b; }
 	aside button { margin-top: .5rem; }
 	.pad { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; max-width: 40rem; margin: auto; padding: .85rem; user-select: none; }
