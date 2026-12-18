@@ -66,9 +66,10 @@ type Shot = {
 	victim?: Aircraft;
 	guided?: boolean;
 	smokeDelay: number;
+	ownerSlot?: number;
 };
 export type FlightStatus = {
-	state: 'ready' | 'returning' | 'flying' | 'complete' | 'falling' | 'crashed' | 'spectating';
+	state: 'ready' | 'returning' | 'flying' | 'complete' | 'falling' | 'crashed';
 	canStart: boolean;
 	text: FlightText;
 };
@@ -77,6 +78,7 @@ type FlightText = {
 	altitude?: string;
 	warning?: string;
 	message?: string;
+	hit?: string;
 };
 
 type FlightHud = {
@@ -94,7 +96,7 @@ function createAircraft() {
 	return {
 		object: new THREE.Group(), airframe: new THREE.Group(), wreckage: createWreckage(),
 		fallVelocity: new THREE.Vector3(), direction: new THREE.Vector3(0, 0, -1),
-		state: 'ready' as Exclude<FlightStatus['state'], 'spectating'>, speed: cruiseSpeed, health: playerHealth,
+		state: 'ready' as FlightStatus['state'], speed: cruiseSpeed, health: playerHealth,
 		damageBar: undefined as DamageBar | undefined, cooldown: 0, lockTarget: undefined as Target | undefined,
 		lockTime: 0, missiles: missile.capacity, nextMissile: 0, torpedoes: torpedo.capacity, nextTorpedo: 0,
 		nextFlare: 0, flareUntil: 0, missileFired: false, torpedoFired: false, flareFired: false,
@@ -106,11 +108,11 @@ type Pilot = ReturnType<typeof createPilot>;
 
 function createPilot(slot: number, controls?: () => FlightControls) {
 	return {
-		slot, controls, craft: createAircraft(), camera: new THREE.PerspectiveCamera(38, 1, 0.3, 550),
+		slot, controls, craft: createAircraft(), switchHeld: false, camera: new THREE.PerspectiveCamera(38, 1, 0.3, 550),
 		cameraHeading: 0, returnFrom: new THREE.Vector3(), returnView: undefined as THREE.Vector3 | undefined,
-		spectating: undefined as Aircraft | undefined,
 		handoffAt: undefined as number | undefined, handoffNoticeUntil: 0,
 		nextLowAltitudeTone: 0,
+		hitUntil: 0, hitKind: '',
 		output: undefined as { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D; stream: MediaStream } | undefined
 	};
 }
@@ -127,7 +129,7 @@ const cruiseSpeed = 65;
 const fighterSpeedRatio = 0.8;
 const carrierLaunchInterval = 12;
 const carrierFighterLimit = 3;
-const reserveDamageScale = 1 / 250;
+
 const lowAltitudeThreshold = 50;
 const lowAltitudeInterval = 0.45;
 const enemyHealth: Record<Exclude<Model, 'player'>, number> = {
@@ -140,8 +142,9 @@ const returnSpeed = 188;
 const radarRange = 750;
 const cameraOffset = new THREE.Vector3(0, 120, 100);
 const cameraView = new THREE.Vector3(0, -135, -145);
-const cameraTrackingDistance = 145;
-const cameraTrackingLimit = 205;
+const cameraMaxFollowLag = 10;
+// HUD geometry uses two logical units per output pixel.
+const snapHud = (value: number) => Math.round(value / 2) * 2;
 export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model) => string, skyUrl: string, report: (status: FlightStatus) => void, fail: (error: unknown) => void) {
 	const localOutput = canvas.getContext('2d');
 	if (!localOutput) throw Error('전투 출력 캔버스를 열 수 없습니다.');
@@ -167,11 +170,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	const audio = createFlightAudio(local.craft.object.position);
 	const wingAim = new THREE.Vector3();
 	const wingRotation = new THREE.Quaternion();
-	const threatLine = new THREE.Line3();
-	const threatPoint = new THREE.Vector3();
 	let remoteRenderer: THREE.WebGLRenderer | undefined;
 	let nextRemoteFrame = 0;
-	let localAssist: (() => FlightControls) | undefined;
 	const light = new THREE.DirectionalLight(0xffe3c0, 2.2);
 	light.position.set(-90, 150, -80);
 	scene.add(new THREE.HemisphereLight(0xd9efff, 0x475b54, 1.55), light);
@@ -214,10 +214,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	const cameraGoal = new THREE.Vector3();
 	const patrolOffset = new THREE.Vector3();
 	const cameraLook = new THREE.Vector3();
-	const cameraForward = new THREE.Vector3();
-	const cameraRight = new THREE.Vector3();
-	const cameraUp = new THREE.Vector3();
-	const cameraContact = new THREE.Vector3();
+	const cameraLag = new THREE.Vector3();
 	const aimPoint = new THREE.Vector3();
 	const viewPoint = new THREE.Vector3();
 	const segment = new THREE.Line3();
@@ -266,79 +263,50 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	}
 
 	function viewPosition(pilot: Pilot) {
-		return pilot.returnView ?? (pilot.spectating ?? pilot.craft).object.position;
+		return pilot.returnView ?? pilot.craft.object.position;
 	}
 
-	function frameNearbyEnemies(camera: THREE.PerspectiveCamera, origin: THREE.Vector3) {
-		const vertical = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * 0.82 / camera.zoom;
-		const horizontal = vertical * camera.aspect;
-		cameraRight.crossVectors(cameraForward, worldUp).normalize();
-		cameraUp.crossVectors(cameraRight, cameraForward);
-
-		let left = -Infinity, right = Infinity, bottom = -Infinity, top = Infinity;
-		let minDepth = Infinity;
-		let tracking = 0;
-		function include(point: THREE.Vector3, radius: number) {
-			point.sub(cameraGoal);
-			const x = point.dot(cameraRight);
-			const y = point.dot(cameraUp);
-			const depth = point.dot(cameraForward) - radius;
-			minDepth = Math.min(minDepth, depth);
-			left = Math.max(left, x + radius - horizontal * depth);
-			right = Math.min(right, x - radius + horizontal * depth);
-			bottom = Math.max(bottom, y + radius - vertical * depth);
-			top = Math.min(top, y - radius + vertical * depth);
-		}
-
-		include(cameraContact.copy(origin), 8);
-		const anchorX = cameraContact.dot(cameraRight);
-		const anchorY = cameraContact.dot(cameraUp);
-		const anchorDepth = minDepth;
+	function nearbyAirThreat(origin: THREE.Vector3) {
+		let closest = 180;
 		for (const enemy of targets) {
-			centerOf(enemy, cameraContact);
-			const distance = cameraContact.distanceTo(origin);
-			if (distance >= cameraTrackingLimit) continue;
-			const influence = 1 - THREE.MathUtils.smoothstep(distance, cameraTrackingDistance, cameraTrackingLimit);
-			tracking = Math.max(tracking, influence);
-			cameraContact.lerp(origin, 1 - influence);
-			include(cameraContact, 8 + Math.max(0, enemy.radius - 8) * influence);
+			const position = enemy.object.position;
+			if (enemy.patrol === 'air' && position.y > origin.y + 20) {
+				closest = Math.min(closest, position.distanceTo(origin));
+			}
 		}
-
-		// Retreat only as far as needed to give the lateral and vertical framing bounds room to overlap.
-		const retreat = Math.min(175, Math.max(0, 25 - minDepth, (left - right) / (2 * horizontal), (bottom - top) / (2 * vertical)));
-		const panX = THREE.MathUtils.clamp(0, Math.min(left - retreat * horizontal, (left + right) / 2),
-			Math.max(right + retreat * horizontal, (left + right) / 2));
-		const panY = THREE.MathUtils.clamp(0, Math.min(bottom - retreat * vertical, (bottom + top) / 2),
-			Math.max(top + retreat * vertical, (bottom + top) / 2));
-		const anchorHalfWidth = Math.max(0, horizontal * (anchorDepth + retreat) - 8);
-		const anchorHalfHeight = Math.max(0, vertical * (anchorDepth + retreat) - 8);
-		cameraGoal.addScaledVector(cameraForward, -retreat)
-			.addScaledVector(cameraRight, THREE.MathUtils.clamp(panX, anchorX - anchorHalfWidth, anchorX + anchorHalfWidth))
-			.addScaledVector(cameraUp, THREE.MathUtils.clamp(panY, anchorY - anchorHalfHeight, anchorY + anchorHalfHeight));
-		return tracking;
+		return 1 - THREE.MathUtils.smoothstep(closest, 70, 180);
 	}
 
 	function updateCamera(pilot: Pilot, dt: number) {
-		const { direction, state } = pilot.spectating ?? pilot.craft;
+		const { camera } = pilot;
+		const { direction, state } = pilot.craft;
 		const origin = viewPosition(pilot);
 		const horizontal = Math.hypot(direction.x, direction.z);
-		const desiredHeading = pilot.returnView || pilot.craft.state === 'ready'
-			? 0 : horizontal > 0.1 ? Math.atan2(-direction.x, -direction.z) : pilot.cameraHeading;
+		const menu = Boolean(pilot.returnView) || state === 'ready' || state === 'returning';
+		const desiredHeading = menu ? 0 : horizontal > 0.1 ? Math.atan2(-direction.x, -direction.z) : pilot.cameraHeading;
 		const delta = desiredHeading - pilot.cameraHeading;
-		pilot.cameraHeading += Math.atan2(Math.sin(delta), Math.cos(delta)) * (1 - Math.exp(-2.05 * dt));
-		cameraGoal.copy(cameraOffset).applyAxisAngle(worldUp, pilot.cameraHeading)
-			.add(origin);
-		cameraForward.copy(cameraView).normalize().applyAxisAngle(worldUp, pilot.cameraHeading);
-		const tracking = state === 'flying' && !pilot.returnView ? frameNearbyEnemies(pilot.camera, origin) : 0;
-		const narrowScreen = THREE.MathUtils.clamp((1 - pilot.camera.aspect) / 0.45, 0, 1);
-		const zoom = THREE.MathUtils.damp(pilot.camera.zoom, 1 - 0.42 * tracking * narrowScreen, 5, dt);
-		if (Math.abs(zoom - pilot.camera.zoom) > 0.00001) {
-			pilot.camera.zoom = zoom;
-			pilot.camera.updateProjectionMatrix();
+		const angle = Math.atan2(Math.sin(delta), Math.cos(delta));
+		pilot.cameraHeading += THREE.MathUtils.clamp(angle * (1 - Math.exp(-1.65 * dt)), -1.35 * dt, 1.35 * dt);
+
+		cameraGoal.copy(cameraOffset).applyAxisAngle(worldUp, pilot.cameraHeading).add(origin);
+		camera.position.lerp(cameraGoal, 1 - Math.exp(-8 * dt));
+		if (menu) {
+			cameraLook.copy(cameraView).applyAxisAngle(worldUp, pilot.cameraHeading).add(camera.position);
+		} else {
+			// Limit positional lag so a sharp turn or dive cannot pull the viewed aircraft out of frame.
+			cameraLag.copy(camera.position).sub(cameraGoal).clampLength(0, cameraMaxFollowLag);
+			camera.position.copy(cameraGoal).add(cameraLag);
+			cameraLook.copy(forward).applyAxisAngle(worldUp, pilot.cameraHeading).multiplyScalar(22).add(origin);
 		}
-		pilot.camera.position.lerp(cameraGoal, 1 - Math.exp(-7 * dt));
-		cameraLook.copy(cameraForward).add(pilot.camera.position);
-		pilot.camera.lookAt(cameraLook);
+		camera.lookAt(cameraLook);
+
+		const threat = state === 'flying' && !menu ? nearbyAirThreat(origin) : 0;
+		const maxWidening = camera.aspect < 1 ? 0.18 : 0.12;
+		const zoom = THREE.MathUtils.damp(camera.zoom, 1 - maxWidening * threat, 1.4, dt);
+		if (Math.abs(zoom - camera.zoom) > 0.00001) {
+			camera.zoom = zoom;
+			camera.updateProjectionMatrix();
+		}
 	}
 
 	function formationAt(pilot: Pilot, origin: THREE.Vector3, result: THREE.Vector3) {
@@ -346,9 +314,9 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	}
 
 	function resetPilot(pilot: Pilot, model: THREE.Object3D, origin: THREE.Vector3) {
-		pilot.spectating = undefined;
 		pilot.handoffAt = undefined;
 		pilot.handoffNoticeUntil = 0;
+		pilot.hitUntil = 0;
 		pilot.nextLowAltitudeTone = 0;
 		audio.setPosition(pilot.slot, pilot.craft.object.position);
 		pilot.craft.wreckage.clear();
@@ -371,7 +339,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	}
 
 	function restart() {
-		if (!battleStarted || returnFlight || local.craft.state === 'falling') return;
+		if (!battleStarted || returnFlight || (targets.length && local.craft.state === 'falling')) return;
 		battleStarted = false;
 		returnFlight = { origin: viewPosition(local).clone(), elapsed: 0, aircraftEntered: false };
 		for (const pilot of pilots) prepareReturn(pilot);
@@ -380,7 +348,6 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 
 	function prepareReturn(pilot: Pilot) {
 		pilot.returnFrom.copy(viewPosition(pilot));
-		pilot.spectating = undefined;
 		pilot.returnView = pilot.returnFrom.clone();
 		pilot.craft.state = 'returning';
 	}
@@ -541,7 +508,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		}
 	}
 
-	function spawnShot(kind: Shot['kind'], origin: THREE.Vector3, aim: THREE.Vector3, enemy = false, target?: Target, victim?: Aircraft) {
+	function spawnShot(kind: Shot['kind'], origin: THREE.Vector3, aim: THREE.Vector3, enemy = false, target?: Target, victim?: Aircraft, ownerSlot?: number) {
 		const isGun = kind === 'gun';
 		const isMissile = kind === 'missile';
 		const isTorpedo = kind === 'torpedo';
@@ -561,7 +528,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		scene.add(mesh);
 		if (isGun || isMissile) audio.play(kind, origin);
 		shots.push({
-			mesh, direction: heading, kind, enemy, target, victim, guided: isMissile, smokeDelay: 0,
+			mesh, direction: heading, kind, enemy, target, victim, ownerSlot, guided: isMissile, smokeDelay: 0,
 			life: isGun ? gun.lifetime : isMissile ? missile.lifetime : isTorpedo ? torpedo.lifetime : flare.activeTime
 		});
 	}
@@ -668,6 +635,12 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		target.nextAttack = Math.max(time - dt, target.nextAttack) + gun.interval;
 		spawnShot('gun', target.turret ? turretOrigin : targetCenter, target.aim, true, undefined, victim);
 		target.turret?.fired();
+	}
+
+	function damageTarget(target: Target, damage: number) {
+		target.damageBar = recordDamage(target.damageBar, target.health, hudTime);
+		target.health = Math.max(0, target.health - damage);
+		if (!target.health) removeTarget(target);
 	}
 
 	function removeTarget(target: Target) {
@@ -820,7 +793,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			audio.play('missileHit', point);
 		}
 		pilot.damageBar = recordDamage(pilot.damageBar, pilot.health, hudTime);
-		const damage = (shot.kind === 'gun' ? gun.damage : missile.damage) * (reserves.has(pilot) ? reserveDamageScale : 1);
+		const damage = shot.kind === 'gun' ? gun.damage : missile.damage;
 		pilot.health = Math.max(0, Math.round((pilot.health - damage) * 1000) / 1000);
 		if (pilot.health > 0) return;
 		if (pilot.state === 'flying') {
@@ -906,7 +879,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			segment.end.copy(position);
 			let hit = false;
 			if (shot.life > 0 && !grounded && (shot.kind === 'gun' || shot.guided || (isTorpedo && !dropping))) {
-				if (shot.enemy) {
+				if (shot.enemy && !isTorpedo) {
 					const victim = shot.kind === 'missile' ? shot.victim : [...aircraft].find(
 						(pilot) => canBeHit(pilot) && intersects(pilot.object.position, 2.3)
 					);
@@ -927,10 +900,14 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 							audio.play('missileHit', closest);
 							waterEffects.splash(closest.x, closest.z, 3);
 						}
-						victim.damageBar = recordDamage(victim.damageBar, victim.health, hudTime);
-						const damage = shot.kind === 'gun' ? gun.damage : isTorpedo ? torpedo.damage : missile.damage;
-						victim.health = Math.max(0, victim.health - damage);
-						if (victim.health === 0) removeTarget(victim);
+						if (shot.ownerSlot !== undefined && (shot.kind === 'missile' || isTorpedo)) {
+							const owner = [...pilots].find((seat) => seat.slot === shot.ownerSlot);
+							if (owner) {
+								owner.hitKind = isTorpedo ? '어뢰 명중' : '미사일 명중';
+								owner.hitUntil = hudTime + 1.1;
+							}
+						}
+						damageTarget(victim, shot.kind === 'gun' ? gun.damage : isTorpedo ? torpedo.damage : missile.damage);
 						hit = true;
 					}
 				}
@@ -972,7 +949,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		}
 		if (!controls.missile) pilot.missileFired = false;
 		if (controls.missile && !pilot.missileFired && pilot.lockTarget && pilot.lockTime >= missile.lockTime && pilot.missiles > 0) {
-			spawnShot('missile', launchDirection.copy(pilot.object.position).addScaledVector(pilot.direction, 5), pilot.direction, false, pilot.lockTarget);
+			spawnShot('missile', launchDirection.copy(pilot.object.position).addScaledVector(pilot.direction, 5), pilot.direction, false, pilot.lockTarget, undefined, [...pilots].find((seat) => seat.craft === pilot)?.slot);
 			if (pilot.missiles === missile.capacity) pilot.nextMissile = time + missile.reloadTime;
 			pilot.missiles--;
 			pilot.missileFired = true;
@@ -1004,7 +981,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			desired.crossVectors(worldUp, launchDirection);
 		}
 		desired.normalize();
-		spawnShot('torpedo', pilot.object.position, desired);
+		spawnShot('torpedo', pilot.object.position, desired, false, undefined, undefined, [...pilots].find((seat) => seat.craft === pilot)?.slot);
 	}
 
 	function placeReserveFormation(origin: THREE.Vector3) {
@@ -1085,69 +1062,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		stepPilot(craft, dt, {
 			pitch: THREE.MathUtils.clamp(-pitch * 1.5, -0.42, 0.42),
 			yaw: THREE.MathUtils.clamp(yaw * 1.35, -0.51, 0.51),
-			roll: 0, throttle: 0, missile: false, torpedo: false, flare: false, gamepad: false
+			roll: 0, throttle: 0, missile: false, torpedo: false, switchUnit: false, flare: false, gamepad: false
 		}, !breaking);
-	}
-
-	function safeReserve(previous: Aircraft) {
-		let safest: Aircraft | undefined;
-		let best = -Infinity;
-		for (const craft of reserves) {
-			if (craft.state !== 'flying') continue;
-			const position = craft.object.position;
-			if (position.y - groundAt(position.x, position.z) < 12) continue;
-			let separation = 360;
-			for (const enemy of targets) {
-				separation = Math.min(separation, position.distanceTo(enemy.object.position) - enemy.radius);
-			}
-			if (separation < 44 || targets.some((enemy) => enemy.lockVictim === craft)) continue;
-			const inDanger = shots.some((shot) => {
-				if (!shot.enemy) return false;
-				if (shot.kind === 'missile') return shot.guided && shot.victim === craft;
-				if (shot.kind !== 'gun') return false;
-				threatLine.start.copy(shot.mesh.position);
-				threatLine.end.copy(shot.mesh.position).addScaledVector(shot.direction, gun.speed * Math.min(0.42, shot.life));
-				threatLine.closestPointToPoint(position, true, threatPoint);
-				return position.distanceToSquared(threatPoint) < 36;
-			});
-			if (inDanger) continue;
-			const score = separation + craft.health - position.distanceTo(previous.object.position) * 0.14;
-			if (score > best) { best = score; safest = craft; }
-		}
-		return safest;
-	}
-
-	function transferControls() {
-		for (const pilot of pilots) {
-			const craft = pilot.craft;
-			if (craft.state !== 'falling' && craft.state !== 'crashed') continue;
-			pilot.handoffAt ??= hudTime + 0.75;
-			if (hudTime < pilot.handoffAt) continue;
-			const previousView = viewPosition(pilot);
-			const next = safeReserve(pilot.spectating ?? craft);
-			if (!next) {
-				if (pilot.spectating?.state === 'flying') continue;
-				const ally = nearestFlyingAircraft(previousView);
-				const destination = ally?.object.position ?? craft.object.position;
-				pilot.camera.position.add(destination).sub(previousView);
-				pilot.spectating = ally;
-				audio.setPosition(pilot.slot, destination);
-				continue;
-			}
-			reserves.delete(next);
-			retired.add(craft);
-			pilot.camera.position.add(next.object.position).sub(previousView);
-			pilot.spectating = undefined;
-			pilot.craft = next;
-			next.damageBar = undefined;
-			next.lockTarget = undefined;
-			next.lockTime = 0;
-			pilot.handoffAt = undefined;
-			pilot.handoffNoticeUntil = hudTime + 1.8;
-			pilot.nextLowAltitudeTone = 0;
-			audio.setPosition(pilot.slot, next.object.position);
-			if (pilot === local) input.reset();
-		}
 	}
 
 	function updateLowAltitudeWarning(pilot: Pilot) {
@@ -1162,6 +1078,46 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		const proximity = 1 - THREE.MathUtils.clamp(clearance / lowAltitudeThreshold, 0, 1);
 		audio.play('lowAltitude', undefined, pilot.slot, 0.15 + 0.85 * proximity);
 		pilot.nextLowAltitudeTone = hudTime + lowAltitudeInterval;
+	}
+
+	function switchAlly(pilot: Pilot) {
+		const available = [...aircraft].filter((craft) =>
+			craft.state === 'flying' && (craft === pilot.craft || reserves.has(craft)));
+		if (!available.length) return;
+		const next = available[(available.indexOf(pilot.craft) + 1) % available.length];
+		if (next === pilot.craft) return;
+		pilot.camera.position.add(next.object.position).sub(viewPosition(pilot));
+		if (pilot.craft.state === 'flying') reserves.add(pilot.craft);
+		else retired.add(pilot.craft);
+		reserves.delete(next);
+		pilot.craft = next;
+		pilot.handoffNoticeUntil = hudTime + 1.8;
+		pilot.handoffAt = undefined;
+		pilot.nextLowAltitudeTone = 0;
+		next.lockTarget = undefined;
+		next.lockTime = 0;
+		next.damageBar = undefined;
+		audio.setPosition(pilot.slot, next.object.position);
+	}
+
+	function stepSeat(pilot: Pilot, dt: number, controls: FlightControls) {
+		const switchPressed = controls.switchUnit && !pilot.switchHeld;
+		pilot.switchHeld = controls.switchUnit;
+		if (switchPressed) switchAlly(pilot);
+		stepPilot(pilot.craft, dt, controls);
+	}
+
+	function cruiseAfterVictory(dt: number) {
+		for (const craft of aircraft) {
+			if (craft.state !== 'complete') continue;
+			craft.direction.setY(0);
+			if (craft.direction.lengthSq() < 0.001) craft.direction.copy(forward);
+			craft.direction.normalize();
+			craft.object.quaternion.slerp(turn.setFromUnitVectors(forward, craft.direction), 1 - Math.exp(-2.5 * dt));
+			craft.airframe.rotation.z = THREE.MathUtils.damp(craft.airframe.rotation.z, 0, 3, dt);
+			craft.speed = THREE.MathUtils.damp(craft.speed, cruiseSpeed, 2, dt);
+			craft.object.position.addScaledVector(craft.direction, craft.speed * dt);
+		}
 	}
 
 	function step(dt: number, controls: FlightControls) {
@@ -1181,20 +1137,16 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			return;
 		}
 		if (!targets.length) {
+			cruiseAfterVictory(dt);
 			updateShots(dt);
 			return;
 		}
 		// Commit control changes before simulating movement and damage for this tick.
-		transferControls();
-		const assist = localAssist?.();
-		stepPilot(local.craft, dt, assist ? {
-			...controls, pitch: assist.pitch || controls.pitch, yaw: assist.yaw || controls.yaw,
-			roll: assist.roll || controls.roll, throttle: assist.throttle || controls.throttle,
-			missile: assist.missile || controls.missile,
-			torpedo: assist.torpedo || controls.torpedo,
-			flare: assist.flare || controls.flare
-		} : controls);
-		for (const pilot of pilots) if (pilot.controls) stepPilot(pilot.craft, dt, pilot.controls());
+		const localControls = controls;
+		for (const pilot of pilots) {
+			const command = pilot.controls?.() ?? localControls;
+			stepSeat(pilot, dt, command);
+		}
 		for (const craft of reserves) stepWingman(craft, dt);
 		time += dt;
 		for (const target of targets) {
@@ -1207,8 +1159,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		updateShots(dt);
 		if (targets.length) {
 			for (const pilot of pilots) updateLowAltitudeWarning(pilot);
-		} else for (const pilot of pilots) {
-			if (pilot.craft.state === 'flying' || pilot.craft.state === 'ready') pilot.craft.state = 'complete';
+		} else {
+			for (const craft of aircraft) if (craft.state === 'flying') craft.state = 'complete';
 		}
 	}
 
@@ -1220,8 +1172,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 
 	function navigationFor(pilot: Pilot) {
 		const { camera } = pilot;
-		const craft = pilot.spectating ?? pilot.craft;
-		const origin = craft.object.position;
+		const craft = pilot.craft;
+		const origin = viewPosition(pilot);
 		const contacts: RadarMark[] = [];
 		const edges: EdgeMarker[] = [];
 		const radarPoint = (x: number, z: number) => ({
@@ -1259,7 +1211,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	}
 
 	function drawNavigation(context: CanvasRenderingContext2D, status: FlightHud, width: number, height: number) {
-		const size = Math.min(93, Math.min(width, height) * 0.27);
+		const size = snapHud(Math.min(92, Math.min(width, height) * 0.27));
 		const left = 12;
 		const top = 12;
 		const midpoint = size / 2;
@@ -1280,26 +1232,17 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		}
 		for (const contact of status.radar.contacts) {
 			context.fillStyle = contact.kind === 'enemy' ? '#ff9a75' : '#a7faed';
-			context.fillRect(contact.x * size / 100 - 2, contact.y * size / 100 - 2, 4, 4);
+			context.fillRect(snapHud(contact.x * size / 100) - 2, snapHud(contact.y * size / 100) - 2, 4, 4);
 		}
 		context.translate(midpoint, midpoint);
 		context.rotate(status.radar.heading - Math.PI / 2);
 		drawTriangle(context, '#fff4d8');
 		context.restore();
-		context.save();
-		context.font = 'bold 16px system-ui';
-		const label = `아군 ${status.allies}`;
-		const labelX = left + size + 8;
-		const labelWidth = Math.ceil(context.measureText(label).width) + 14;
-		context.fillStyle = '#10232ce8';
-		context.fillRect(labelX, top + 3, labelWidth, 24);
-		context.fillStyle = '#a7faed';
-		context.fillText(label, labelX + 7, top + 21);
-		context.restore();
+		drawHudLabel(context, `아군 ${status.allies}`, (left + size + 8) / 2, top / 2, 'left', '#a7faed');
 
 		for (const marker of status.edges) {
 			context.save();
-			context.translate(marker.x * width / 100, marker.y * height / 100);
+			context.translate(snapHud(marker.x * width / 100), snapHud(marker.y * height / 100));
 			context.rotate(marker.angle);
 			drawTriangle(context, '#ff9a75');
 			context.restore();
@@ -1319,7 +1262,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	function hudFor(pilot: Pilot): FlightHud {
 		const target = pilot.craft.state === 'flying' ? pilot.craft.lockTarget : undefined;
 		const lock = !target ? 'searching' : pilot.craft.lockTime >= missile.lockTime ? 'locked' : 'acquiring';
-		const aim = pilot.craft.state === 'ready' || pilot.craft.state === 'flying'
+		const aim = (pilot.craft.state === 'ready' || pilot.craft.state === 'flying')
 			? screenPoint(aimPoint.copy(pilot.craft.object.position).addScaledVector(pilot.craft.direction, 70), pilot.camera)
 			: undefined;
 		return {
@@ -1335,20 +1278,16 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		if (pilot.craft.state === 'ready' || pilot.craft.state === 'returning') {
 			return { message: pilot.slot === 0 ? undefined : '호스트의 게임 시작 대기' };
 		}
-		if (pilot.craft.state === 'complete' || (pilot.spectating && !targets.length)) return { message: '표적 전부 격파' };
-		if (pilot.spectating) {
-			const wingman = reserves.has(pilot.spectating);
-			return { message: wingman ? '아군기 관전 · 조종권 인계 대기' : '아군 플레이어 관전',
-				altitude: `고도 ${Math.round(pilot.spectating.object.position.y)} m` };
+		if (pilot.craft.state === 'complete') return { message: '표적 전부 격파' };
+		if (pilot.craft.state === 'falling' || pilot.craft.state === 'crashed') {
+			const available = [...reserves].some((craft) => craft.state === 'flying');
+			return { message: available ? '아군 유닛 전환 키를 눌러 계속 플레이' : '기체 추락' };
 		}
-		if (pilot.craft.state === 'falling') return { message: '기체 격추 · 추락 중' };
-		if (pilot.craft.state === 'crashed') return {
-			message: targets.length && [...reserves].some((craft) => craft.state === 'flying') ? '안전한 아군 기체 대기 중' : '기체 추락'
-		};
+
 		const incoming = shots.some((shot) => shot.victim === pilot.craft && shot.kind === 'missile' && shot.guided);
 		const warning = incoming ? '적 미사일 접근'
 			: targets.some((enemy) => enemy.lockVictim === pilot.craft) ? '적 미사일 락온' : undefined;
-		return { altitude: `고도 ${Math.round(pilot.craft.object.position.y)} m`, warning,
+		return { hit: pilot.hitUntil > hudTime ? pilot.hitKind : undefined, altitude: `고도 ${Math.round(pilot.craft.object.position.y)} m`, warning,
 			message: pilot.handoffNoticeUntil > hudTime ? '아군 기체 조종권 인계' : undefined };
 	}
 
@@ -1357,14 +1296,14 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			if (!bar || hudTime - bar.at >= damageBarDuration) return;
 			const position = screenPoint(aimPoint.copy(object.position).addScaledVector(worldUp, heightOffset), camera);
 			if (!position) return;
-			const x = Math.round(width * position.x / 100) - 17;
-			const y = Math.round(height * position.y / 100) - 9;
+			const x = snapHud(width * position.x / 100 - 17);
+			const y = snapHud(height * position.y / 100 - 9);
 			context.fillStyle = '#10232c';
 			context.fillRect(x, y, 34, 8);
 			context.fillStyle = '#fc655d';
-			context.fillRect(x + 2, y + 2, Math.round(30 * trailingHealth(bar, health, hudTime) / maxHealth), 4);
+			context.fillRect(x + 2, y + 2, snapHud(30 * trailingHealth(bar, health, hudTime) / maxHealth), 4);
 			context.fillStyle = '#77e46e';
-			context.fillRect(x + 2, y + 2, Math.round(30 * health / maxHealth), 4);
+			context.fillRect(x + 2, y + 2, snapHud(30 * health / maxHealth), 4);
 		}
 		function drawTarget(target: Target) {
 			draw(target.object, target.health, target.maxHealth, target.damageBar, target.patrol === 'air' ? 4.5 : 10);
@@ -1375,8 +1314,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	}
 
 	function drawWeaponCharge(context: CanvasRenderingContext2D, craft: Aircraft, width: number, height: number) {
-		const x = width - 85;
-		const y = height - 15;
+		const x = width - 86;
+		const y = height - 16;
 		const charging = (next: number, duration: number) => THREE.MathUtils.clamp(1 - (next - time) / duration, 0, 1);
 		const outline = '#fff4d8';
 		const backing = '#10232c';
@@ -1401,7 +1340,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			context.save();
 			context.clip();
 			context.fillStyle = underwater ? '#ffcf87' : charge;
-			context.fillRect(xOffset, row - tail, 40 * progress, 2 * tail);
+			context.fillRect(xOffset, snapHud(row - tail), snapHud(40 * progress), 2 * tail);
 			context.restore();
 			context.stroke();
 		}
@@ -1415,7 +1354,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		}
 
 		const centerX = width - 22;
-		const centerY = y - 9;
+		const centerY = y - 8;
 		const radius = 13;
 		const flareCharge = charging(craft.nextFlare, flare.interval);
 		context.beginPath();
@@ -1431,24 +1370,41 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		context.fillStyle = charge;
 		context.fill();
 		context.fillStyle = flareCharge > 0.5 ? backing : outline;
-		context.fillRect(centerX - 1, centerY - 4, 2, 8);
-		context.fillRect(centerX - 4, centerY - 1, 8, 2);
+		context.fillRect(centerX - 2, centerY - 4, 2, 8);
+		context.fillRect(centerX - 4, centerY - 2, 8, 2);
 		context.restore();
 	}
 
-	function drawRemoteText(context: CanvasRenderingContext2D, text: FlightText, width: number, height: number) {
+	function drawHudLabel(
+		context: CanvasRenderingContext2D, label: string, x: number, y: number,
+		align: 'left' | 'center' | 'right', color = '#fff4d8', background = '#10232c'
+	) {
 		context.save();
-		context.fillStyle = '#fff4d8';
-		context.font = 'bold 16px system-ui';
-		context.textAlign = 'right';
-		if (text.altitude) context.fillText(text.altitude, width - 12, 25);
-		context.textAlign = 'center';
-		if (text.message) context.fillText(text.message, width / 2, height * 0.36);
-		if (text.warning) {
-			context.fillStyle = '#ff826e';
-			context.fillText(text.warning, width / 2, 44);
-		}
+		// Rasterize at the output resolution so small glyphs land on full pixels.
+		context.resetTransform();
+		context.font = 'bold 11px system-ui';
+		context.textAlign = 'left';
+		context.textBaseline = 'alphabetic';
+		const pad = 4;
+		const textWidth = Math.ceil(context.measureText(label).width);
+		const width = textWidth + pad * 2;
+		const offset = align === 'center' ? width / 2 : align === 'right' ? width : 0;
+		const left = Math.round(x - offset);
+		const top = Math.round(y);
+		context.fillStyle = background;
+		context.fillRect(left, top, width, 17);
+		context.fillStyle = color;
+		context.fillText(label, left + pad, top + 12);
 		context.restore();
+	}
+
+	function drawRemoteText(context: CanvasRenderingContext2D, text: FlightText) {
+		const { width, height } = context.canvas;
+		const label = text.altitude;
+		if (label) drawHudLabel(context, label, width - 6, width < 145 ? 25 : 6, 'right');
+		if (text.hit) drawHudLabel(context, text.hit, width / 2, height * 0.65, 'center', '#a7faed');
+		if (text.message) drawHudLabel(context, text.message, width / 2, height * 0.36, 'center');
+		if (text.warning) drawHudLabel(context, text.warning, width / 2, height * 0.21, 'center', '#ffd6c8', '#652e35');
 	}
 
 	function renderFlightFrame(pilot: Pilot, renderer: THREE.WebGLRenderer, context: CanvasRenderingContext2D) {
@@ -1480,7 +1436,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			}
 		}
 		if (pilot.craft.state === 'flying') drawWeaponCharge(context, pilot.craft, width, height);
-		if (pilot.slot !== 0) drawRemoteText(context, textFor(pilot), width, height);
+		if (pilot.slot !== 0) drawRemoteText(context, textFor(pilot));
 	}
 
 	function joinPilot(slot: number, controls: () => FlightControls) {
@@ -1575,7 +1531,9 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		for (const pilot of pilots) updateCamera(pilot, dt);
 		renderFlightFrame(local, renderer, localOutput!);
 		if (remoteRenderer && now >= nextRemoteFrame) {
-			nextRemoteFrame = now + 1000 / 30;
+			// Preserve the 30 Hz cadence when animation frames arrive slightly late.
+			const interval = 1000 / 30;
+			nextRemoteFrame = now - Math.min(now - nextRemoteFrame, interval) % interval + interval;
 			for (const pilot of pilots) {
 				if (!pilot.output) continue;
 				const { canvas: surface, context } = pilot.output;
@@ -1584,7 +1542,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			}
 		}
 		if (now - lastReport >= 100) {
-			report({ state: local.spectating ? (targets.length ? 'spectating' : 'complete') : local.craft.state, canStart: !returnFlight && !battleStarted && !targets.length, text: textFor(local) });
+			report({ state: local.craft.state, canStart: !returnFlight && !battleStarted && !targets.length, text: textFor(local) });
 			lastReport = now;
 		}
 		frameId = requestAnimationFrame(frame);
@@ -1619,7 +1577,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		if (active) fail(error);
 	});
 
-	return { startEncounter, restart, joinPilot, configureInput: input.configure, suspendInput: input.suspend, setLocalAssist: (read?: () => FlightControls) => { localAssist = read; }, dispose() {
+	return { startEncounter, restart, joinPilot, configureInput: input.configure, suspendInput: input.suspend, dispose() {
 		active = false;
 		cancelAnimationFrame(frameId);
 		observer.disconnect();

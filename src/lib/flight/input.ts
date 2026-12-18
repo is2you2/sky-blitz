@@ -10,7 +10,7 @@ export type FlightBindings = {
 	padIndex: number;
 };
 
-const flightButtons = ['up', 'down', 'left', 'right', 'x', 'y', 'r1', 'l1', 'l2', 'r2', 'b', 'start'];
+const flightButtons = ['up', 'down', 'left', 'right', 'r1', 'l1', 'l2', 'r2', 'b', 'a', 'start'];
 
 function connectedGamepads(index: number, allowNonstandard: boolean) {
 	if (!document.hasFocus() || document.hidden) return [];
@@ -27,13 +27,13 @@ function connectedGamepads(index: number, allowNonstandard: boolean) {
 export function bindFlightInput(restart: () => void) {
 	const keys = new Set<string>();
 	const bindings = new Set([
-		'KeyW', 'KeyS', 'ArrowUp', 'ArrowDown', 'KeyA', 'KeyD', 'KeyQ', 'KeyE', 'ShiftLeft', 'ControlLeft',
-		'KeyR', 'KeyF', 'KeyG', 'KeyC'
+		'KeyW', 'KeyS', 'ArrowUp', 'ArrowDown', 'KeyA', 'KeyD', 'ShiftLeft', 'ControlLeft',
+		'KeyR', 'KeyF', 'KeyG', 'KeyC', 'KeyV'
 	]);
 	let restartPressed = false;
 	let configuration: FlightBindings | undefined;
 	let suspended = false;
-	const idle = { pitch: 0, yaw: 0, roll: 0, throttle: 0, missile: false, torpedo: false, flare: false, gamepad: false };
+	const idle = { pitch: 0, yaw: 0, roll: 0, throttle: 0, missile: false, torpedo: false, switchUnit: false, flare: false, gamepad: false };
 
 	function menuKey() {
 		return configuration ? configuration.keys.start : 'KeyR';
@@ -92,10 +92,11 @@ export function bindFlightInput(restart: () => void) {
 			return {
 				pitch: (Number(pitchUp) - Number(pitchDown)) || -mappedAxis('leftY', 1),
 				yaw: (Number(digital('left', 'KeyA')) - Number(digital('right', 'KeyD'))) || -mappedAxis('leftX', 0),
-				roll: (Number(digital('x', 'KeyQ')) - Number(digital('y', 'KeyE'))) || -mappedAxis('rightX', 2),
+				roll: 0,
 				throttle: (Number(key('r1', 'ShiftLeft')) - Number(key('l1', 'ControlLeft'))) || mappedButton('r1', 5) - mappedButton('l1', 4),
 				missile: key('l2', 'KeyF') || mappedButton('l2', 6) > 0.5,
 				torpedo: key('r2', 'KeyG') || mappedButton('r2', 7) > 0.5,
+				switchUnit: key('a', 'KeyV') || mappedButton('a', 0) > 0.5,
 				flare: key('b', 'KeyC') || mappedButton('b', 1) > 0.5,
 				gamepad: pads.length > 0
 			};

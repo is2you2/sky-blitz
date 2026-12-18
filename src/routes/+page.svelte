@@ -4,17 +4,15 @@
 	import ControlGuide from '#lib/flight/ControlGuide.svelte';
 	import { startTraining, type FlightStatus } from '#lib/flight/training.ts';
 
-	import Guest from '#lib/remote/Guest.svelte';
 	import Invite from '#lib/remote/Invite.svelte';
 	import { openSkyRoom, prepareEmberModule } from '#lib/remote/session.ts';
 
 	let canvas = $state<HTMLCanvasElement>();
-	let mode = $state<'loading' | 'host' | 'pc' | 'controller'>('loading');
+	let mode = $state<'loading' | 'host'>('loading');
 	let embedded = $state(false);
 	let room = $state<Awaited<ReturnType<typeof openSkyRoom>>>();
 	let opening = $state(false);
 	let roomMessage = $state('');
-	let pairing = $state('');
 	let mounted = false;
 	const inputOverlays = new Set<string>();
 	let emberSession: ReturnType<typeof prepareEmberModule> | undefined;
@@ -93,15 +91,12 @@
 		try {
 			const ember = await getEmberSession();
 			if (!mounted) return;
-			const opened = await openSkyRoom(ember, location.href, training.joinPilot, (message) => {
+			const opened = await openSkyRoom(ember, training.joinPilot, (message) => {
 				room = undefined;
-				pairing = '';
 				roomMessage = message;
-				training?.setLocalAssist();
 			});
 			if (!mounted) { await opened.close().catch(() => {}); return; }
 			room = opened;
-			training.setLocalAssist(opened.localControls);
 		} catch (failure) {
 			roomMessage = failure instanceof Error ? failure.message : String(failure);
 		} finally { opening = false; }
@@ -110,8 +105,6 @@
 	async function closeRoom() {
 		const current = room;
 		room = undefined;
-		pairing = '';
-		training?.setLocalAssist();
 		if (!current) return;
 		closing = true;
 		try { await current.close(); }
@@ -121,8 +114,7 @@
 
 	onMount(() => {
 		mounted = true;
-		const play = new URLSearchParams(location.search).get('play');
-		mode = play === 'pc' || play === 'controller' ? play : 'host';
+		mode = 'host';
 		embedded = window.parent !== window;
 		if (mode === 'host') void tick().then(() => {
 			if (!mounted) return;
@@ -143,9 +135,7 @@
 	<meta name="description" content="키보드 또는 게임패드로 조종하는 Sky Blitz 비행 훈련" />
 </svelte:head>
 
-{#if mode === 'pc' || mode === 'controller'}
-	<Guest role={mode} />
-{:else if mode === 'host'}
+{#if mode === 'host'}
 <main>
 	<canvas bind:this={canvas} tabindex="0" aria-label="Sky Blitz 3D 비행 훈련 화면"></canvas>
 	{#if (status?.state === 'ready' || status?.state === 'returning') && !error}
@@ -158,10 +148,7 @@
 					{#if room}
 						<div class="invites">
 							<small>Ember 서버 {room.serverOrigin}</small>
-							<Invite title="모바일로 플레이" url={room.mobileUrl} />
-							<a class="pixel-button" href={room.pcUrl} target="_blank" rel="noopener noreferrer">PC로 플레이 링크 열기</a>
-							<button class="pixel-button" onclick={() => { pairing = room?.pairLink() ?? ''; }}>이 PC에 모바일 컨트롤러 연결</button>
-							{#if pairing}<Invite title="이 PC의 컨트롤러 · 2분" url={pairing} />{/if}
+							<Invite title="플레이어 초대" url={room.inviteUrl} />
 							<button class="pixel-button" onclick={closeRoom}>온라인 방 닫기</button>
 						</div>
 					{:else if embedded}
@@ -189,6 +176,7 @@
 		<div class="notice pixel-panel" role="status">{error || '훈련 장비 준비 중'}</div>
 	{:else}
 		{#if status.text.altitude}<output class="altitude">{status.text.altitude}</output>{/if}
+		{#if status.text.hit}<output class="hit-confirmation pixel-panel">{status.text.hit}</output>{/if}
 		{#if status.text.warning}<div class="warning" role="status">{status.text.warning}</div>{/if}
 		{#if status.text.message}<div class="notice pixel-panel" role="status">{status.text.message}</div>{/if}
 		{#if status.state === 'crashed' || status.state === 'complete'}
@@ -235,6 +223,7 @@
 	.title-screen h1 img {
 		display: block;
 		width: clamp(14rem, 42vw, 31.5rem);
+		width: round(down, clamp(14rem, 42vw, 31.5rem), 56px);
 		max-width: 100%;
 		height: auto;
 		image-rendering: pixelated;
@@ -246,7 +235,7 @@
 		gap: .65rem;
 		pointer-events: auto;
 	}
-	.title-actions .pixel-button { justify-content: space-between; padding-inline: 1rem; font-size: .96rem; text-align: left; }
+	.title-actions .pixel-button { justify-content: space-between; padding-inline: 1rem; font-size: 16px; line-height: 20px; text-align: left; }
 	.title-actions .pixel-button::after {
 		content: '';
 		width: 12px;
@@ -258,11 +247,13 @@
 	.title-actions .pixel-button--primary { min-height: 49px; }
 	.title-actions small { color: var(--ui-teal); padding-top: .2rem; text-shadow: 1px 2px var(--ui-ink); }
 	.title-actions p { padding: .55rem; font-size: .8rem; }
-	.return-button { position: absolute; top: 48%; left: 50%; transform: translateX(-50%); }
-	.notice { position: absolute; top: 38%; left: 50%; transform: translate(-50%, -50%); width: max-content; max-width: 80%; padding: .65rem 1rem; text-align: center; pointer-events: none; }
-	.altitude, .warning { position: absolute; font-size: .85rem; font-weight: 700; pointer-events: none; }
-	.altitude { top: 1rem; right: 1rem; text-shadow: 2px 2px var(--ui-ink); }
-	.warning { top: 21%; left: 50%; transform: translateX(-50%); padding: .4rem .65rem; background: #652e35; border: 2px solid #f98e76; box-shadow: 2px 3px var(--ui-ink); }
+	.return-button, .notice, .warning { position: absolute; inset-inline: 0; margin-inline: auto; width: max-content; }
+	.return-button { top: 48%; top: round(nearest, 48%, 1px); }
+	.notice { top: 38%; top: round(nearest, 38%, 1px); max-width: 80%; padding: 10px 16px; text-align: center; pointer-events: none; }
+	.hit-confirmation { position: absolute; top: 65%; inset-inline: 0; margin-inline: auto; width: max-content; padding: 6px 12px; color: var(--ui-teal); pointer-events: none; }
+	.altitude, .warning { position: absolute; font-size: 14px; line-height: 18px; font-weight: 700; pointer-events: none; }
+	.altitude { top: 16px; right: 16px; padding: 4px 8px; background: #10232c; }
+	.warning { top: 21%; top: round(nearest, 21%, 1px); padding: 6px 10px; background: #652e35; border: 2px solid #f98e76; box-shadow: 2px 3px var(--ui-ink); }
 	.online { display: grid; justify-items: start; gap: .75rem; pointer-events: auto; width: min(27rem, calc(100vw - 2rem)); max-height: 84dvh; overflow: auto; padding: clamp(.75rem, 3vw, 1.2rem); }
 	.online h2 { width: 100%; }
 	.online p { font-size: .88rem; line-height: 1.55; }
@@ -273,11 +264,11 @@
 	@media (max-width: 620px) {
 		.title-screen { justify-items: center; padding-inline: 1.15rem; }
 		.title-screen h1 { width: min(23rem, 100%); }
-		.title-screen h1 img { width: 100%; }
+		.title-screen h1 img { width: 100%; width: round(down, 100%, 56px); margin-inline: auto; }
 	}
 	@media (max-height: 440px) {
 		.title-screen { padding-block: .3rem; }
-		.title-screen h1 img { width: min(30vw, 21rem); }
+		.title-screen h1 img { width: min(30vw, 21rem); width: round(down, min(30vw, 21rem), 56px); }
 		.title-actions { gap: .45rem; }
 	}
 </style>

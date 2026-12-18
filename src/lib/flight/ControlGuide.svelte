@@ -4,13 +4,14 @@
 	const buttons = [
 		{ id: 'up', label: '기수 내리기', key: 'W / ↑', pad: '왼쪽 스틱 위' },
 		{ id: 'down', label: '기수 올리기', key: 'S / ↓', pad: '왼쪽 스틱 아래' },
-		{ id: 'left', label: '왼쪽 급선회', key: 'A / Q', pad: '왼쪽·오른쪽 스틱 왼쪽' },
-		{ id: 'right', label: '오른쪽 급선회', key: 'D / E', pad: '왼쪽·오른쪽 스틱 오른쪽' },
+		{ id: 'left', label: '왼쪽 급선회', key: 'A', pad: '왼쪽 스틱 왼쪽' },
+		{ id: 'right', label: '오른쪽 급선회', key: 'D', pad: '왼쪽 스틱 오른쪽' },
 		{ id: 'r1', label: '가속', key: '왼쪽 Shift', pad: 'RB' },
 		{ id: 'l1', label: '감속', key: '왼쪽 Ctrl', pad: 'LB' },
 		{ id: 'l2', label: '미사일', key: 'F', pad: 'LT' },
 		{ id: 'r2', label: '어뢰', key: 'G', pad: 'RT' },
 		{ id: 'b', label: '플레어', key: 'C', pad: 'B / ○' },
+		{ id: 'a', label: '아군 유닛 전환', key: 'V', pad: 'A / ×' },
 		{ id: 'start', label: '메뉴 복귀', key: 'R', pad: 'START' }
 	];
 </script>

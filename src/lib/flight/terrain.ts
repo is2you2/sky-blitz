@@ -9,6 +9,7 @@ export function createTerrain(seed: number) {
 	const material = new MeshStandardMaterial({ vertexColors: true, flatShading: true });
 	const chunks = new Map<string, Chunk>();
 	const color = new Color();
+	let retainedCells = '';
 
 	function islandAt(column: number, row: number): Island {
 		let state = Math.imul(column, 0x6c8e9cf5) ^ Math.imul(row, 0x4f1bbcdc) ^ seed;
@@ -95,6 +96,12 @@ export function createTerrain(seed: number) {
 			return Math.abs(gridX - x) < Math.abs(gridZ - z) ? { x: gridX, z } : { x, z: gridZ };
 		},
 		sync(viewers: Iterable<Vector3>, enemies: Iterable<Vector3>) {
+			const views = [...viewers];
+			const units = [...enemies];
+			const cell = (position: Vector3) => Math.floor(position.x / chunkSize) + ',' + Math.floor(position.z / chunkSize);
+			const cells = [...new Set(views.map(cell))].sort().join('|') + ';' + [...new Set(units.map(cell))].sort().join('|');
+			if (cells === retainedCells) return;
+			retainedCells = cells;
 			const required = new Set<string>();
 			function retain(position: Vector3, radius: number) {
 				const column = Math.floor(position.x / chunkSize);
@@ -107,8 +114,8 @@ export function createTerrain(seed: number) {
 					}
 				}
 			}
-			for (const position of viewers) retain(position, 2);
-			for (const position of enemies) retain(position, 0);
+			for (const position of views) retain(position, 2);
+			for (const position of units) retain(position, 0);
 			for (const [key, chunk] of chunks) if (!required.has(key)) removeChunk(key, chunk);
 		},
 		islands() {
