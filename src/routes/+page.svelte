@@ -1,19 +1,34 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import { asset } from '$app/paths';
 	import { startTraining, type FlightStatus } from '#lib/flight/training.ts';
 
-	let canvas: HTMLCanvasElement;
+	import Guest from '#lib/remote/Guest.svelte';
+	import Invite from '#lib/remote/Invite.svelte';
+	import { openSkyRoom, prepareEmberModule } from '#lib/remote/session.ts';
+
+	let canvas = $state<HTMLCanvasElement>();
+	let mode = $state<'loading' | 'host' | 'pc' | 'controller'>('loading');
+	let embedded = $state(false);
+	let room = $state<Awaited<ReturnType<typeof openSkyRoom>>>();
+	let opening = $state(false);
+	let roomMessage = $state('');
+	let pairing = $state('');
+	let mounted = false;
+	let emberSession: ReturnType<typeof prepareEmberModule> | undefined;
+	let closing = $state(false);
+	let emberBindings = $state(false);
 	let status = $state<FlightStatus>();
 	let error = $state('');
-	let stop: (() => void) | undefined;
+	let training: ReturnType<typeof startTraining> | undefined;
 
 	function launch() {
-		stop?.();
+		if (!canvas) return;
+		training?.dispose();
 		status = undefined;
 		error = '';
 		try {
-			stop = startTraining(canvas, (kind) => asset(`models/${kind}.glb`), (value) => {
+			training = startTraining(canvas, (kind) => asset(`models/${kind}.glb`), asset('textures/sky.png'), (value) => {
 				status = value;
 			}, () => {
 				error = '기체 모델을 불러오지 못했습니다.';
@@ -23,9 +38,66 @@
 		}
 	}
 
+	function getEmberSession() {
+		return emberSession ??= prepareEmberModule((event) => {
+			if (!mounted) return;
+			if (event.type === 'input-configuration' && event.config) {
+				training?.configureInput(event.config);
+				emberBindings = true;
+			}
+			if (event.type === 'input-settings') training?.suspendInput(event.open === true);
+		}).catch((error) => { emberSession = undefined; throw error; });
+	}
+
+	async function startRoom() {
+		if (!training || opening || closing) return;
+		opening = true;
+		roomMessage = '';
+		try {
+			const ember = await getEmberSession();
+			if (!mounted) return;
+			const opened = await openSkyRoom(ember, location.href, training.joinPilot, (message) => {
+				room = undefined;
+				pairing = '';
+				roomMessage = message;
+				training?.setLocalAssist();
+			});
+			if (!mounted) { await opened.close().catch(() => {}); return; }
+			room = opened;
+			training.setLocalAssist(opened.localControls);
+		} catch (failure) {
+			roomMessage = failure instanceof Error ? failure.message : String(failure);
+		} finally { opening = false; }
+	}
+
+	async function closeRoom() {
+		const current = room;
+		room = undefined;
+		pairing = '';
+		training?.setLocalAssist();
+		if (!current) return;
+		closing = true;
+		try { await current.close(); }
+		catch (error) { if (mounted) roomMessage = String(error); }
+		finally { closing = false; }
+	}
+
 	onMount(() => {
-		launch();
-		return () => stop?.();
+		mounted = true;
+		const play = new URLSearchParams(location.search).get('play');
+		mode = play === 'pc' || play === 'controller' ? play : 'host';
+		embedded = window.parent !== window;
+		if (mode === 'host') void tick().then(() => {
+			if (!mounted) return;
+			launch();
+			if (embedded) void getEmberSession().catch((error) => { if (mounted) roomMessage = String(error); });
+		});
+		return () => {
+			mounted = false;
+			void closeRoom();
+			void emberSession?.then((ember) => ember.dispose(), () => {});
+			training?.dispose();
+		};
 	});
 </script>
 
@@ -34,6 +106,9 @@
 	<meta name="description" content="키보드, 마우스 또는 게임패드로 조종하는 Sky Blitz 비행 훈련" />
 </svelte:head>
 
+{#if mode === 'pc' || mode === 'controller'}
+	<Guest role={mode} />
+{:else if mode === 'host'}
 <main>
 	<canvas bind:this={canvas} tabindex="0" aria-label="Sky Blitz 3D 비행 훈련 화면"></canvas>
 	<header>
@@ -43,6 +118,7 @@
 		</div>
 		{#if status && !error}
 			<dl>
+				<div><dt>기체</dt><dd data-testid="health">{status.health}%</dd></div>
 				<div><dt>속도</dt><dd>{status.speed} <small>m/s</small></dd></div>
 				<div><dt>고도</dt><dd>{status.altitude} <small>m</small></dd></div>
 				<div><dt>남은 표적</dt><dd data-testid="targets">{status.remaining}</dd></div>
@@ -52,6 +128,18 @@
 
 	{#if status && !error}
 		<div class="reticle" aria-hidden="true"><span></span></div>
+		{#if status.marker && status.state === 'flying'}
+			<div class="target-marker" class:locked={status.lock === 'locked'}
+				style:left={`${status.marker.x}%`} style:top={`${status.marker.y}%`} aria-hidden="true"></div>
+		{/if}
+		<div class="weapons">
+			<span data-testid="lock">{status.lock === 'locked' ? '락온 완료' : status.lock === 'acquiring' ? '락온 중' : '표적 탐색'}</span>
+			<span data-testid="missiles">{status.missileWait > 0 ? `미사일 재장전 ${status.missileWait.toFixed(1)}초` : '미사일 준비'}</span>
+			<span data-testid="flares">{status.flareWait > 0 ? `플레어 재사용 ${status.flareWait.toFixed(1)}초` : '플레어 준비'}</span>
+		</div>
+		{#if status.incoming && status.state === 'flying'}
+			<div class="warning" role="status">적 미사일 접근</div>
+		{/if}
 	{/if}
 
 	{#if error || status?.state !== 'flying'}
@@ -64,19 +152,42 @@
 				조종하거나 발사하면 훈련을 시작합니다
 			{:else if status.state === 'crashed'}
 				기체 추락 · R 또는 START로 재시작
+			{:else if status.state === 'destroyed'}
+				기체 격추 · R 또는 START로 재시작
 			{:else}
 				표적 전부 격파 · R 또는 START로 재시작
 			{/if}
 		</div>
 	{/if}
 
+	{#if status && !error}
+		<details class="online">
+			<summary>온라인 협동</summary>
+			{#if room}
+				<div class="invites">
+					<small>Ember 서버 {room.serverOrigin}</small>
+					<Invite title="모바일로 플레이" url={room.mobileUrl} />
+					<a href={room.pcUrl} target="_blank" rel="noopener noreferrer">PC로 플레이 링크 열기</a>
+					<button onclick={() => { pairing = room?.pairLink() ?? ''; }}>이 PC에 모바일 컨트롤러 연결</button>
+					{#if pairing}<Invite title="이 PC의 컨트롤러 · 2분" url={pairing} />{/if}
+					<button onclick={closeRoom}>온라인 방 닫기</button>
+				</div>
+			{:else if embedded}
+				<button disabled={opening || closing} onclick={startRoom}>{opening ? '연결 중' : 'Ember 방 열기'}</button>
+			{:else}
+				<p>Ember의 모듈 화면에서 이 게임을 열어 온라인 방을 만들 수 있습니다.</p>
+			{/if}
+			{#if roomMessage}<p role="status">{roomMessage}</p>{/if}
+		</details>
+	{/if}
 	<footer>
 		<div>
-			<p><strong>키보드·마우스</strong> 마우스 또는 WASD 방향 · Q/E 롤 · Shift/Ctrl 속도 · 클릭/Space 발사 · R 재시작</p>
-			<p><strong>{status?.gamepad ? '게임패드 연결됨' : '게임패드'}</strong> 왼쪽 스틱 방향 · 오른쪽 스틱 좌우 롤 · LB/RB 속도 · RT 발사 · START 재시작</p>
+			<p><strong>키보드·마우스</strong> {emberBindings ? 'Ember 키 설정 사용 · 마우스로 방향 조종 · 좌클릭 기관총 · 우클릭 미사일' : '마우스 또는 WASD 방향 · Q/E 롤 · Shift/Ctrl 속도 · 좌클릭/Space 기관총 · 우클릭/F 미사일 · C 플레어 · R 재시작'}</p>
+			<p><strong>{status?.gamepad ? '게임패드 연결됨' : '게임패드'}</strong> 왼쪽 스틱 방향 · 오른쪽 스틱 좌우 롤 · LB/RB 속도 · RT 기관총 · LT 미사일 · B/○ 플레어 · START 재시작</p>
 		</div>
 	</footer>
 </main>
+{/if}
 
 <style>
 	:global(body) { margin: 0; background: #12282f; font-family: system-ui, sans-serif; }
@@ -96,4 +207,14 @@
 	.notice { position: absolute; top: 38%; left: 50%; transform: translate(-50%, -50%); width: max-content; max-width: 80%; padding: 0.7rem 1rem; text-align: center; background: #112b35e8; border: 1px solid #f5dbac70; pointer-events: none; }
 	.reticle { position: absolute; top: 50%; left: 50%; width: 26px; height: 26px; transform: translate(-50%, -50%); border: 1px solid #fff4d88c; border-radius: 50%; box-shadow: 0 0 3px #193b41; display: grid; place-items: center; pointer-events: none; }
 	.reticle span { width: 3px; height: 3px; border-radius: 50%; background: #ffdfa0; }
+	.target-marker { position: absolute; width: 30px; height: 30px; transform: translate(-50%, -50%) rotate(45deg); border: 2px dashed #ffdb8f; pointer-events: none; }
+	.target-marker.locked { border-style: solid; border-color: #a7faed; }
+	.weapons, .warning { position: absolute; left: 50%; transform: translateX(-50%); pointer-events: none; }
+	.weapons { top: calc(50% + 34px); display: grid; gap: 0.2rem; color: #f3fff9; text-align: center; font-size: 0.75rem; font-weight: 750; text-shadow: 0 1px 4px #10232c, 0 1px 2px #10232c; }
+	.warning { top: 26%; padding: 0.35rem 0.65rem; color: #ffddd6; background: #641f24; border: 1px solid #ffa08c; font-weight: 800; }
+	.online { position: absolute; z-index: 2; top: 5.5rem; right: .8rem; max-width: min(18rem, 82vw); max-height: 70vh; overflow: auto; padding: .55rem .7rem; background: #10232ce8; border: 1px solid #65929b; border-radius: .4rem; }
+	.online summary { cursor: pointer; }
+	.online button { color: inherit; background: #234854; border: 1px solid #65929b; border-radius: .4rem; padding: .45rem .6rem; font: inherit; cursor: pointer; }
+	.online a { color: #a7faed; }
+	.invites { display: grid; gap: .55rem; margin-top: .55rem; }
 </style>
