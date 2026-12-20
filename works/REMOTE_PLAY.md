@@ -71,6 +71,7 @@ type RemoteDescriptor = {
   controls: {id: string; label: string; binding?: string}[]; // at most 32
   layout?: "buttons" | "classic" | "dual-stick";
   inputSettings?: boolean;
+  inputDefaults?: {keys?: Record<string,string>; pads?: Record<string,number>; axes?: Record<string,number>};
   chat?: boolean;
   display?: {
     mode: "fixed" | "adaptive";
@@ -366,6 +367,30 @@ Call `api.input.get()` to discover all supported IDs, including controls the gam
 
 Declare only supported control IDs. Buttons are `up down left right a b x y l1 r1 l2 r2 start select l3 r3`. Axes are `leftX leftY rightX rightY`. Optional `binding` overrides the button string sent by guests. For example, `{id:"a",label:"Jump",binding:"jump"}` emits button `jump` while the local key map still uses `a`.
 
+### Game-specific default mappings
+
+Set optional `descriptor.inputDefaults` before `describe` or room creation. Supply only the actions to override. Keyboard values use `KeyboardEvent.code`, gamepad buttons use zero-based indices 0–31, and axes use indices 0–15.
+
+```js
+const descriptor = {
+  version: 1,
+  id: "my-game",
+  title: "My game",
+  controls: [
+    {id: "a", label: "Jump"},
+    {id: "leftX", label: "Move horizontally"}
+  ],
+  inputDefaults: {
+    keys: {a: "Space"},
+    pads: {a: 1},
+    axes: {leftX: 0}
+  }
+};
+await api.request("describe", {descriptor});
+```
+
+Mappings are applied in this order: Ember defaults, game defaults, saved user settings. Both hosts and guests use the room's game defaults. Reset inputs restores the game's defaults, including Ember defaults for omitted entries. Existing saved settings remain effective until the player resets or changes them. Changing a default does not overwrite saved settings. Read the effective mapping using `api.input.get()` and `input-configuration`.
+
 ### Writing input settings labels
 
 Use **Controls** for the in-game button and **Customize your keyboard and gamepad buttons.** for its hint. Call `api.input.open()` when clicked.
@@ -394,7 +419,17 @@ For host bindings set `inputSettings:true`. Subscribe before describe. Map contr
 
 - Fixed mode fits the native video raster with optional integer scaling. Use it for retro games and fixed canvases. No guest viewport is required.
 - Adaptive mode is the default. Accept viewport changes and cap the transmitted raster. Ember's receiver budget is 640×360 landscape or 360×640 portrait. Pixelated scaling defaults to true. For different simultaneous guest views, render separate canvases.
-- The guest initially sees a preview with settings. Enter game starts audio and requests fullscreen. Right-click entry skips fullscreen. Changing Ember tabs preserves the connection but pauses guest audio and releases inputs.
+- The guest initially sees a preview. On touch devices the entry screen offers Enter game and Leave. Desktop players can review input settings before entering. Enter game starts audio and requests fullscreen. Right-click entry skips fullscreen. Changing Ember tabs preserves the connection but pauses guest audio and releases inputs.
+
+## Local rendering participants
+
+Create a data-only room with `api.request("open-local", {roomId, descriptor, url})`. Supply an absolute HTTP(S) participant page URL. Share the returned `joinUrls[0]`. Ember opens that page in a participant component and appends the selected server and room as URL parameters. The participant renders its own scene. Keep application state authoritative on the host and exchange snapshots and input through WebRTC data channels.
+
+The participant page connects with `connectEmberModule()`, subscribes with `onEvent`, then calls `api.request("join")`. This returns `peerId, hostId, playerNumber, descriptor, rtcConfiguration, context`. The parent owns its anonymous WebSocket and forwards `rp:data` and room lifecycle events. Use `api.send(hostId, data)` for signaling. The host uses the existing `api.send(peerId, data)` and `rp:data` handlers. Define the application's join packet and WebRTC data protocol in the game. Send no video track for local rendering.
+
+`input.get()` and `input.open()` use the room descriptor and saved game mappings. Apply `input-configuration`, `input-settings` and `chat-focus` as documented. Guest chat submission emits `chat-send`. Send it to the host through your data channel, validate and broadcast it, then call `chat.publish()` for received messages. Close peer connections and release held controls on `rp:closed` or page destruction. Calling `close` leaves the room.
+
+A game with a direct WebSocket participant implementation can initially use the appended server/room parameters, but must migrate that connection to `join` to integrate Ember's chat and room controls. Use one anonymous room connection per participant. The participant page must support iframe embedding and implement its own mobile controls. The Ember component exposes settings and leave actions. Screen-streaming invitations are created through `open`.
 
 ## Chat and names
 

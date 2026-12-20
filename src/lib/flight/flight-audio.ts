@@ -1,6 +1,6 @@
 import type { Vector3 } from 'three';
 
-type Effect = 'gun' | 'missile' | 'warning' | 'lockConfirmed' | 'lowAltitude' | 'flare' | 'missileHit' | 'waterImpact' | 'groundImpact';
+export type Effect = 'gun' | 'missile' | 'warning' | 'lockConfirmed' | 'lowAltitude' | 'flare' | 'missileHit' | 'waterImpact' | 'groundImpact';
 const durationByEffect: Record<Effect, number> = {
 	gun: 0.095, missile: 0.55, warning: 0.625, lockConfirmed: 0.18, lowAltitude: 0.14,
 	flare: 0.24, missileHit: 0.38, waterImpact: 0.72, groundImpact: 0.49
@@ -17,7 +17,7 @@ const lockPulseLength = 0.06;
 const lockPulseSpacing = 0.09;
 type Listener = { position: Vector3; output: AudioNode };
 
-export function createFlightAudio(localPosition: Vector3) {
+export function createFlightAudio(localPosition: Vector3, onSound?: (effect: Effect, position: Vector3 | undefined, slot: number | undefined, intensity: number) => void) {
 	let context: AudioContext | undefined;
 	const listeners = new Map<number, Listener>();
 	const samples = new Map<Effect, AudioBuffer>();
@@ -78,6 +78,7 @@ export function createFlightAudio(localPosition: Vector3) {
 	}
 
 	function play(effect: Effect, position?: Vector3, slot?: number, intensity = 1) {
+		onSound?.(effect, position, slot, intensity);
 		const ctx = context;
 		if (ctx?.state !== 'running') return;
 		const routes = [...listeners].flatMap(([id, listener]) => {
@@ -106,17 +107,10 @@ export function createFlightAudio(localPosition: Vector3) {
 	return {
 		unlock() { void getContext()?.resume().catch(() => {}); },
 		play,
-		addRemote(slot: number, position: Vector3, stream: MediaStream) {
-			const destination = getContext()?.createMediaStreamDestination();
-			if (!destination) return;
-			listeners.set(slot, { position, output: destination });
-			for (const track of destination.stream.getAudioTracks()) stream.addTrack(track);
-		},
 		setPosition(slot: number, position: Vector3) {
 			const listener = listeners.get(slot);
 			if (listener) listener.position = position;
 		},
-		removeRemote(slot: number) { listeners.delete(slot); },
 		dispose() { listeners.clear(); void context?.close().catch(() => {}); }
 	};
 }

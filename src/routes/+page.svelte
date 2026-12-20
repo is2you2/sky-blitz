@@ -4,11 +4,12 @@
 	import ControlGuide from '#lib/flight/ControlGuide.svelte';
 	import { startTraining, type FlightStatus } from '#lib/flight/training.ts';
 
+	import Participant from '#lib/remote/Participant.svelte';
 	import Invite from '#lib/remote/Invite.svelte';
 	import { openSkyRoom, prepareEmberModule } from '#lib/remote/session.ts';
 
 	let canvas = $state<HTMLCanvasElement>();
-	let mode = $state<'loading' | 'host'>('loading');
+	let mode = $state<'loading' | 'host' | 'participant'>('loading');
 	let embedded = $state(false);
 	let room = $state<Awaited<ReturnType<typeof openSkyRoom>>>();
 	let opening = $state(false);
@@ -94,7 +95,7 @@
 			const opened = await openSkyRoom(ember, training.joinPilot, (message) => {
 				room = undefined;
 				roomMessage = message;
-			});
+			}, training.onSound);
 			if (!mounted) { await opened.close().catch(() => {}); return; }
 			room = opened;
 		} catch (failure) {
@@ -114,7 +115,7 @@
 
 	onMount(() => {
 		mounted = true;
-		mode = 'host';
+		mode = new URLSearchParams(location.search).get('play') === 'participant' ? 'participant' : 'host';
 		embedded = window.parent !== window;
 		if (mode === 'host') void tick().then(() => {
 			if (!mounted) return;
@@ -135,7 +136,9 @@
 	<meta name="description" content="키보드 또는 게임패드로 조종하는 Sky Blitz 비행 훈련" />
 </svelte:head>
 
-{#if mode === 'host'}
+{#if mode === 'participant'}
+	<Participant />
+{:else if mode === 'host'}
 <main>
 	<canvas bind:this={canvas} tabindex="0" aria-label="Sky Blitz 3D 비행 훈련 화면"></canvas>
 	{#if (status?.state === 'ready' || status?.state === 'returning') && !error}

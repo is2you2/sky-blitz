@@ -1,4 +1,5 @@
-// @ts-nocheck -- Vendored Ember SDK. Its public types are declared in ember-sdk.ts.
+// @ts-nocheck
+// Vendored Ember SDK; typed through ember-sdk.ts.
 export function connectEmberModule(timeoutMs = 8000) {
     if (window.parent === window)
         return Promise.reject(Error('Open this game as an Ember module'));
@@ -43,7 +44,7 @@ function session(port) {
             fn(m.event); };
     port.start();
     function request(method, params) { if (closed)
-        return Promise.reject(Error('Module disconnected')); return new Promise((resolve, reject) => { const id = String(++serial), timer = setTimeout(() => { pending.delete(id); reject(Error('Ember request timed out')); }, method === 'open' ? 20000 : 12000); pending.set(id, { resolve, reject, timer }); port.postMessage({ id, method, params }); }); }
+        return Promise.reject(Error('Module disconnected')); return new Promise((resolve, reject) => { const id = String(++serial), timer = setTimeout(() => { pending.delete(id); reject(Error('Ember request timed out')); }, (method === 'open' || method === 'open-local' || method === 'join') ? 20000 : 12000); pending.set(id, { resolve, reject, timer }); port.postMessage({ id, method, params }); }); }
     const input = {
         get: () => request('input:get'),
         open: () => request('input:open'),

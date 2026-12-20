@@ -22,6 +22,7 @@ export type RemoteDescriptor = {
 	controls: { id: string; label: string; binding?: string }[];
 	layout?: 'buttons' | 'classic' | 'dual-stick';
 	inputSettings?: boolean;
+	inputDefaults?: { keys?: Record<string, string>; pads?: Record<string, number>; axes?: Record<string, number> };
 	chat?: boolean;
 	display?: { mode: 'fixed' | 'adaptive'; scaling?: 'integer' | 'fit'; pixelated?: boolean };
 };

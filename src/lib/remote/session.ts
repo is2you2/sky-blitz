@@ -1,5 +1,4 @@
-import { displayFps } from '../flight/display';
-import { recordMediaSample } from '../flight/performance';
+import type { WorldState, SoundEvent } from './state-protocol';
 import type { FlightControls } from '../flight/input';
 import { connectEmberModule, type ModuleEvent, type RemoteDescriptor } from './ember-sdk';
 
@@ -9,13 +8,16 @@ export const neutral: FlightControls = {
 
 const descriptor: RemoteDescriptor = {
 	version: 1, id: 'sky-blitz', title: 'Sky Blitz', layout: 'dual-stick', inputSettings: true, chat: true,
+	inputDefaults: {
+		keys: { a: 'KeyV', b: 'KeyC', l2: 'KeyZ', r2: 'KeyX', l1: 'KeyA', r1: 'KeyD' }
+	},
 	display: { mode: 'adaptive', scaling: 'fit', pixelated: true },
 	controls: [
 		{ id: 'up', label: '기수 내리기' }, { id: 'down', label: '기수 올리기' },
 		{ id: 'left', label: '왼쪽 급선회' }, { id: 'right', label: '오른쪽 급선회' },
 		{ id: 'leftX', label: '좌우 급선회' }, { id: 'leftY', label: '기수 내리기·올리기' },
 		{ id: 'r1', label: '가속' }, { id: 'l1', label: '감속' },
-		{ id: 'l2', label: '미사일' }, { id: 'r2', label: '어뢰' }, { id: 'a', label: '아군 유닛 전환' }, { id: 'b', label: '플레어' }, { id: 'start', label: '호스트 메뉴 복귀' }
+		{ id: 'l2', label: '미사일' }, { id: 'r2', label: '어뢰' }, { id: 'a', label: '아군 유닛 전환' }, { id: 'b', label: '플레어' }, { id: 'start', label: '메뉴' }
 	]
 };
 
@@ -42,7 +44,7 @@ export async function prepareEmberModule(onEvent: (event: ModuleEvent) => void) 
 		throw error;
 	}
 }
-type PilotOutput = { stream: MediaStream; resize: (width: number, height: number) => void; close: () => void };
+type PilotOutput = { snapshot: () => WorldState; resize: (width: number, height: number) => void; close: () => void };
 type HostRoom = {
 	joinUrls: string[];
 	context: { version: 1; serverOrigin: string; signalingPath: string };
@@ -51,7 +53,7 @@ type HostRoom = {
 
 type Peer = {
 	id: string; pc: RTCPeerConnection; generation: number;
-	slot: number; input: ReturnType<typeof readInput>; output?: PilotOutput; viewerReady: boolean; restartPending?: boolean; offering?: boolean; timer?: ReturnType<typeof setTimeout>;
+	slot: number; state?: RTCDataChannel; events?: RTCDataChannel; input: ReturnType<typeof readInput>; output?: PilotOutput; viewerReady: boolean; restartPending?: boolean; offering?: boolean; timer?: ReturnType<typeof setTimeout>;
 };
 
 function randomCode(bytes: number) {
@@ -78,14 +80,39 @@ function axis(value: unknown) {
 }
 
 function readInput() {
+	let snapshot: FlightControls | undefined;
+	let lastSequence = -1;
+	let receivedAt = 0;
+	let actions = {missile:false,torpedo:false,flare:false,switchUnit:false};
+	const pulses = new Set<keyof typeof actions>();
 	const buttons = new Map<string, string>();
 	const axes = new Map<string, Map<string, number>>();
-	function clear() { buttons.clear(); axes.clear(); }
+	function clear() { snapshot = undefined; buttons.clear(); axes.clear(); pulses.clear(); actions={missile:false,torpedo:false,flare:false,switchUnit:false}; }
 	return {
 		clear,
 		receive(raw: unknown) {
 			const data = parse(raw);
 			if (!data) return;
+			if (data.type === 'actions') {
+				const next = parse(data.controls);
+				if (!next) return;
+				for (const key of Object.keys(actions) as (keyof typeof actions)[]) {
+					const pressed = next[key] === true;
+					if (pressed && !actions[key]) pulses.add(key);
+					actions[key] = pressed;
+				}
+				return;
+			}
+			if (data.type === 'input' && typeof data.sequence === 'number' && Number.isSafeInteger(data.sequence)) {
+				const controls = parse(data.controls);
+				if (!controls || data.sequence <= lastSequence) return;
+				lastSequence = data.sequence;
+				receivedAt = performance.now();
+				snapshot = { ...neutral, pitch: axis(controls.pitch), yaw: axis(controls.yaw), roll: axis(controls.roll),
+					throttle: axis(controls.throttle), targetId: Number.isSafeInteger(controls.targetId) && Number(controls.targetId) >= 0 ? Number(controls.targetId) : undefined, missile: controls.missile === true, torpedo: controls.torpedo === true,
+					flare: controls.flare === true, switchUnit: controls.switchUnit === true };
+				return;
+			}
 			if (data.type === 'releaseAll') clear();
 			const source = typeof data.source === 'string' ? data.source.slice(0, 80) : '';
 			if (typeof data.button === 'string' && buttonIds.has(data.button)) {
@@ -102,6 +129,13 @@ function readInput() {
 			}
 		},
 		value(): FlightControls {
+			if (snapshot) {
+				if (performance.now() - receivedAt >= 500) return neutral;
+				const current = {...snapshot, ...actions};
+				for (const action of pulses) current[action] = true;
+				pulses.clear();
+				return current;
+			}
 			const down = (id: string) => [...buttons.values()].includes(id);
 			const stick = (id: string) => {
 				let strongest = 0;
@@ -159,25 +193,10 @@ function emberOrigin(value: string) {
 	return url.origin;
 }
 
-async function configureVideo(pc: RTCPeerConnection) {
-	for (const sender of pc.getSenders()) {
-		if (sender.track?.kind !== 'video') continue;
-		const params = sender.getParameters();
-		if (!params.encodings?.length) continue;
-		params.degradationPreference = 'maintain-framerate';
-		for (const encoding of params.encodings) {
-			encoding.maxBitrate = 4_000_000;
-			encoding.maxFramerate = displayFps;
-			encoding.priority = 'high';
-			encoding.networkPriority = 'high';
-		}
-		await sender.setParameters(params);
-	}
-}
-
 export async function openSkyRoom(
 	ember: EmberModule, addPilot: (slot: number, controls: () => FlightControls) => PilotOutput,
-	onClose: (reason: string) => void
+	onClose: (reason: string) => void,
+	subscribeSound: (listener: (event: SoundEvent) => void) => () => void
 ) {
 	const roomId = randomCode(6);
 	let mobileUrl: string;
@@ -187,7 +206,10 @@ export async function openSkyRoom(
 	let endpoint: { origin: string; path: string };
 	let config: RTCConfiguration;
 	try {
-		const info = await ember.request<HostRoom>('open', { roomId, descriptor });
+		const participant = new URL(location.href);
+		participant.search = '';
+		participant.searchParams.set('play', 'participant');
+		const info = await ember.request<HostRoom>('open-local', { roomId, descriptor, url: participant.href });
 		const context = info?.context;
 		if (context?.version !== 1 || context.signalingPath !== signalingPath || !info.joinUrls?.[0]) {
 			throw Error('Ember Remote Play v1 서버 정보를 확인할 수 없습니다.');
@@ -222,32 +244,22 @@ export async function openSkyRoom(
 		const record = { from: slot, text: text.trim(), timestamp: new Date(now).toISOString(),
 			...(typeof name === 'string' && name.trim() ? { name: name.trim().slice(0, 80) } : {}) };
 		await ember.chat.publish(record);
-		if (!closed) send('*', { type: 'chat', ...record });
+		if (!closed) for (const peer of peers.values()) {
+			if (peer.events?.readyState === 'open') peer.events.send(JSON.stringify({type:'chat', ...record}));
+		}
 	}
-	let sampling = false;
-	const statsTimer = new URLSearchParams(location.search).has('profile') ? setInterval(async () => {
-		if (sampling || closed) return;
-		sampling = true;
-		try {
-			await Promise.all([...peers.values()].map(async (peer) => {
-				try {
-					const stats = await peer.pc.getStats();
-					stats.forEach((row) => {
-						if (row.type === 'outbound-rtp' && row.kind === 'video') recordMediaSample({
-							at: performance.now(), slot: peer.slot, framesEncoded: row.framesEncoded ?? 0,
-							totalEncodeTime: row.totalEncodeTime ?? 0, framesSent: row.framesSent ?? 0,
-							bytesSent: row.bytesSent ?? 0, fps: row.framesPerSecond ?? 0,
-							width: row.frameWidth ?? 0, height: row.frameHeight ?? 0,
-							totalPacketSendDelaySeconds: row.totalPacketSendDelay ?? 0
-						});
-						if (row.type === 'candidate-pair' && row.state === 'succeeded' && row.nominated) recordMediaSample({
-							at: performance.now(), slot: peer.slot, rttMs: (row.currentRoundTripTime ?? 0) * 1000
-						});
-					});
-				} catch { /* A peer can close while a sample is pending. */ }
-			}));
-		} finally { sampling = false; }
-	}, 1000) : undefined;
+	const stateTimer = setInterval(() => {
+		for (const peer of peers.values()) {
+			if (!peer.viewerReady || peer.state?.readyState !== 'open' || peer.state.bufferedAmount > 32768) continue;
+			const snapshot = peer.output?.snapshot();
+			if (snapshot) peer.state.send(JSON.stringify(snapshot));
+		}
+	}, 50);
+	const detachSound = subscribeSound((event) => {
+		for (const peer of peers.values()) {
+			if (peer.events?.readyState === 'open' && peer.events.bufferedAmount < 65536) peer.events.send(JSON.stringify(event));
+		}
+	});
 
 	function drop(id: string) {
 		const peer = peers.get(id);
@@ -263,6 +275,7 @@ export async function openSkyRoom(
 
 	async function join(id: string, data: Packet) {
 		if (peers.has(id)) return;
+		if (data.client !== 'sky-state') throw Error('Sky Blitz의 플레이어 초대 링크로 접속해 주세요.');
 		const slot = [1, 2, 3].find((value) => ![...peers.values()].some((peer) => peer.slot === value));
 		if (slot === undefined) throw Error('플레이어 정원이 찼습니다.');
 		const pc = new RTCPeerConnection(config);
@@ -272,17 +285,22 @@ export async function openSkyRoom(
 		handlers.set(id, setSignalHandler(pc));
 		peer.output = addPilot(slot, () => input.value());
 		resizePilot(peer.output, parse(data.viewport));
-		for (const track of peer.output.stream.getTracks()) {
-			if (track.kind === 'video') track.contentHint = 'motion';
-			pc.addTransceiver(track, { direction: 'sendonly', streams: [peer.output.stream] });
-		}
-		const channel = pc.createDataChannel('input', { ordered: false, maxRetransmits: 0 });
+		const channel = pc.createDataChannel('state', { ordered: false, maxRetransmits: 0 });
+		const events = pc.createDataChannel('events', { ordered: true });
+		peer.state = channel;
+		peer.events = events;
+		events.onmessage = ({ data: raw }) => {
+			if (typeof raw !== 'string' || raw.length > 4096) return;
+			const message = parse(raw);
+			if (message?.type === 'actions') input.receive(raw);
+			if (message?.type === 'chat') void publishChat(peer.slot, message.text, message.name).catch(() => {});
+		};
 		peer.timer = setTimeout(() => {
 			send(id, { type: 'error', message: 'WebRTC 연결 시간이 초과됐습니다.' });
 			drop(id);
 		}, 18000);
 		channel.onopen = () => clearTimeout(peer.timer);
-		channel.onmessage = ({ data }) => { if (peer.viewerReady) input.receive(data); };
+		channel.onmessage = ({ data }) => { if (peer.viewerReady && typeof data === 'string' && data.length <= 2048) input.receive(data); };
 		channel.onclose = () => drop(id);
 		pc.onconnectionstatechange = () => {
 			if (pc.connectionState === 'disconnected') {
@@ -350,7 +368,6 @@ export async function openSkyRoom(
 		if (data.type === 'signal' && data.generation === peer.generation) {
 			const signal = parse(data.signal);
 			if (signal) void handlers.get(id)?.(signal).then(async () => {
-				if (signal.type === 'answer') await configureVideo(peer.pc).catch((error) => console.warn('영상 송신 설정 적용 실패', error));
 				await restartIce(peer);
 			}).catch(() => drop(id));
 		}
@@ -363,7 +380,8 @@ export async function openSkyRoom(
 	function release() {
 		if (closed) return;
 		closed = true;
-		clearInterval(statsTimer);
+		clearInterval(stateTimer);
+		detachSound();
 		for (const id of peers.keys()) drop(id);
 		unsubscribe();
 	}
@@ -375,4 +393,121 @@ export async function openSkyRoom(
 	}
 
 	return { inviteUrl: mobileUrl, serverOrigin: endpoint.origin, openChat: () => ember.chat.open(), close };
+}
+
+export async function joinStateRoom(ember: EmberModule, options: {
+	read: () => FlightControls;
+	world: (state: WorldState) => void;
+	sound: (event: SoundEvent, slot: number) => void;
+	status: (text: string, connected: boolean) => void;
+	chat: (message: {from: number; text: string; timestamp: string; name?: string}) => void;
+}) {
+	const pc = new RTCPeerConnection();
+	const signalHandler = setSignalHandler(pc);
+	let host = '', generation = 0, slot = 0, inputSequence = 0;
+	let state: RTCDataChannel | undefined, events: RTCDataChannel | undefined;
+	let closed = false, lastWorldAt = performance.now();
+	let lastActions = '';
+	let lastInput = '', lastInputAt = 0;
+	const send = (data: unknown) => {
+		if (host && !closed) ember.send(host,data);
+	};
+	const viewport = () => ({width:innerWidth,height:innerHeight,pixelRatio:devicePixelRatio});
+	const signal = (value: unknown) => send({type:'signal',generation,signal:value});
+	const timer = setInterval(() => {
+		if (closed) return;
+		const controls = document.hidden ? neutral : options.read();
+		const encoded = JSON.stringify(controls);
+		const now = performance.now();
+		if (state?.readyState === 'open' && state.bufferedAmount < 4096 && (encoded !== lastInput || now - lastInputAt >= 100)) {
+			state.send(JSON.stringify({type:'input',sequence:++inputSequence,controls}));
+			lastInput = encoded;
+			lastInputAt = now;
+		}
+		const actions = JSON.stringify([controls.missile,controls.torpedo,controls.flare,controls.switchUnit]);
+		if (events?.readyState === 'open' && actions !== lastActions) {
+			events.send(JSON.stringify({type:'actions',controls}));
+			lastActions = actions;
+		}
+		if (performance.now() - lastWorldAt > 5000) options.status('호스트 상태 수신 대기 중', false);
+	}, 1000 / 60);
+	const resize = () => send({type:'remote-control',control:{type:'viewport',...viewport()}});
+	window.addEventListener('resize',resize);
+	function receive(message: ModuleEvent) {
+		if (closed) return;
+		if (message.type === 'chat-send') {
+			if (events?.readyState === 'open') events.send(JSON.stringify({type:'chat',text:message.text,name:message.name}));
+			return;
+		}
+		if (message.type === 'rp:closed' || message.type === 'rp:error') {
+			fail(String(message.reason ?? message.message ?? '방이 닫혔습니다.'));
+			return;
+		}
+		if (message.type !== 'rp:data' || message.from !== host) return;
+		const packet = parse(message.data);
+		if (!packet) return;
+		if (packet.type === 'error' || packet.type === 'room-closed') {
+			options.status(String(packet.message ?? '연결이 종료됐습니다.'),false);
+			close();
+			return;
+		}
+		if (packet.type === 'joined') {
+			generation = Number(packet.generation);
+			slot = Number(packet.playerId);
+		}
+		if (packet.rtcConfiguration) pc.setConfiguration(packet.rtcConfiguration as RTCConfiguration);
+		if (packet.type === 'signal' && packet.generation === generation) {
+			const value = parse(packet.signal);
+			if (value) void signalHandler(value,signal).catch(() => fail('데이터 연결에 실패했습니다.'));
+		}
+	}
+	pc.onicecandidate = ({candidate}) => { if (candidate) signal({type:'ice',candidate:candidate.toJSON()}); };
+	pc.ondatachannel = ({channel}) => {
+		if (channel.label === 'state') state = channel;
+		if (channel.label === 'events') events = channel;
+		channel.onopen = () => {
+			if (state?.readyState === 'open' && events?.readyState === 'open') {
+				send({type:'remote-control',control:{type:'viewer-ready'}});
+				resize();
+			}
+		};
+		channel.onmessage = ({data}) => {
+			const packet = parse(data);
+			if (!packet) return;
+			if (packet.type === 'world' && packet.version === 1 && Array.isArray(packet.visuals)) {
+				lastWorldAt = performance.now();
+				options.world(packet as unknown as WorldState);
+				options.status('연결됨',true);
+			}
+			if (packet.type === 'sound') options.sound(packet as unknown as SoundEvent,slot);
+			if (packet.type === 'chat') options.chat(packet as unknown as {from:number;text:string;timestamp:string});
+		};
+		channel.onclose = () => { if (!closed) fail('데이터 연결이 종료됐습니다.'); };
+	};
+	pc.onconnectionstatechange = () => {
+		if (pc.connectionState === 'failed') fail('연결이 끊어졌습니다.');
+	};
+	function fail(text: string) { options.status(text,false); close(); }
+	function close() {
+		if (closed) return;
+		closed = true;
+		clearInterval(timer);
+		window.removeEventListener('resize',resize);
+		pc.close();
+		detach();
+		void ember.request('close').catch(() => {});
+	}
+	// Subscribe before join: the parent can forward room events before the request resolves.
+	const queued: ModuleEvent[] = [];
+	const detach = ember.onEvent(event => { if (!host) queued.push(event); else receive(event); });
+	try {
+		const joined = await ember.request<{hostId:string;rtcConfiguration:RTCConfiguration}>('join');
+		if (!joined.hostId || !Array.isArray(joined.rtcConfiguration?.iceServers)) throw Error('Ember 참가 정보를 확인할 수 없습니다.');
+		host = joined.hostId;
+		pc.setConfiguration(joined.rtcConfiguration);
+		send({type:'join',client:'sky-state',viewport:viewport()});
+		for (const event of queued.splice(0)) receive(event);
+		if (closed) throw Error('Ember 방 연결이 종료됐습니다.');
+	} catch (error) { close(); throw error; }
+	return { close };
 }

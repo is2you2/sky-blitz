@@ -37,11 +37,3 @@ export function createFlightProfiler() {
 		}
 	};
 }
-
-export function recordMediaSample(sample: Sample) {
-	const target = window as Window & { skyPerformance?: { rtc: Sample[] } };
-	const samples = target.skyPerformance?.rtc;
-	if (!samples) return;
-	if (samples.length === 1800) samples.shift();
-	samples.push(sample);
-}

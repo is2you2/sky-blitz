@@ -3,14 +3,15 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { bindFlightInput, type FlightControls } from './input';
 import { flare, gun, missile, slewDirection, torpedo } from './weapons';
-import { displayFps, fitFlightRaster, rasterWidth, rasterHeight } from './display';
+import { fitFlightRaster, rasterWidth } from './display';
 import { createWreckage } from './wreckage';
 import { createWaterEffects } from './water-effects';
 import { createWaterSurface } from './water-surface';
 import { createMissileSmoke } from './missile-smoke';
 import { createTerrain } from './terrain';
 import { createFighterManeuver } from './fighter-ai';
-import { createFlightAudio } from './flight-audio';
+import type { WorldState, SoundEvent, VisualState } from '../remote/state-protocol';
+import { createFlightAudio, type Effect } from './flight-audio';
 import { cloneFlightModel, createModelBatcher, detailedFlightModel } from './model-batching';
 import { prepareModelLighting } from './lighting';
 import { createTurret } from './turret';
@@ -116,7 +117,7 @@ function createPilot(slot: number, controls?: () => FlightControls) {
 		handoffAt: undefined as number | undefined, handoffNoticeUntil: 0,
 		nextLowAltitudeTone: 0,
 		hitUntil: 0, hitKind: '',
-		output: undefined as { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D; stream: MediaStream; renderer?: THREE.WebGLRenderer } | undefined
+
 	};
 }
 
@@ -133,6 +134,21 @@ const fighterSpeedRatio = 0.8;
 const carrierLaunchInterval = 12;
 const carrierFighterLimit = 3;
 
+function moveAircraft(pilot: Pick<Aircraft, 'speed' | 'object' | 'airframe' | 'direction'>, dt: number, controls: FlightControls) {
+	const turn = new THREE.Quaternion();
+		pilot.speed = THREE.MathUtils.clamp(pilot.speed + controls.throttle * 36 * dt, 32, 120);
+		const yaw = THREE.MathUtils.clamp(
+			(controls.yaw + controls.roll) * quickTurnRate, -quickTurnRate, quickTurnRate
+		);
+		pilot.object.quaternion.premultiply(turn.setFromAxisAngle(worldUp, yaw * dt));
+		pilot.object.quaternion.multiply(turn.setFromAxisAngle(localRight, -controls.pitch * pitchRate * dt)).normalize();
+		pilot.airframe.rotation.z = THREE.MathUtils.damp(
+			pilot.airframe.rotation.z, maxBank * yaw / quickTurnRate, 9, dt
+		);
+		pilot.direction.copy(forward).applyQuaternion(pilot.object.quaternion);
+		pilot.object.position.addScaledVector(pilot.direction, pilot.speed * dt);
+}
+
 const lowAltitudeThreshold = 50;
 const lowAltitudeInterval = 0.45;
 const enemyHealth: Record<Exclude<Model, 'player'>, number> = {
@@ -148,7 +164,7 @@ const cameraView = new THREE.Vector3(0, -135, -145);
 const cameraMaxFollowLag = 10;
 // HUD geometry uses two logical units per output pixel.
 const snapHud = (value: number) => Math.round(value / 2) * 2;
-export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model) => string, skyUrl: string, report: (status: FlightStatus) => void, fail: (error: unknown) => void) {
+export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model) => string, skyUrl: string, report: (status: FlightStatus) => void, fail: (error: unknown) => void, remote = false) {
 	const localOutput = canvas.getContext('2d');
 	if (!localOutput) throw Error('전투 출력 캔버스를 열 수 없습니다.');
 	const renderer = new THREE.WebGLRenderer({ antialias: false });
@@ -158,7 +174,6 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	const menuLogo = new Image();
 	menuLogo.src = new URL('../ui/sky-blitz-title.png', new URL(skyUrl, location.href)).href;
 	const profiler = createFlightProfiler();
-	const separateViews = new URLSearchParams(location.search).get('renderMode') !== 'shared';
 	scene.background = new THREE.Color(0xaac9d2);
 	let active = true;
 	const sky = new THREE.TextureLoader().load(skyUrl, (texture) => {
@@ -175,10 +190,12 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	const aircraft = new Set([local.craft]);
 	const reserves = new Set<Aircraft>();
 	const retired = new Set<Aircraft>();
-	const audio = createFlightAudio(local.craft.object.position);
+	const soundListeners = new Set<(event: SoundEvent) => void>();
+	const audio = createFlightAudio(local.craft.object.position, (effect, position, slot, intensity) => {
+		if (!remote) for (const listener of soundListeners) listener({ type: 'sound', effect, at: hudTime, position: position?.toArray(), slot, intensity });
+	});
 	const wingAim = new THREE.Vector3();
 	const wingRotation = new THREE.Quaternion();
-	let nextRemoteFrame = 0;
 	const light = new THREE.DirectionalLight(0xffe3c0, 2.2);
 	light.castShadow = false;
 	light.position.set(-90, 150, -80);
@@ -311,7 +328,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 
 		const threat = state === 'flying' && !menu ? nearbyAirThreat(origin) : 0;
 		const maxWidening = camera.aspect < 1 ? 0.18 : 0.12;
-		const zoom = THREE.MathUtils.damp(camera.zoom, 1 - maxWidening * threat, 1.4, dt);
+		const zoomTarget = remote && remoteFrame && predictedId < 0 ? remoteFrame.view.zoom : 1 - maxWidening * threat;
+		const zoom = THREE.MathUtils.damp(camera.zoom, zoomTarget, 1.4, dt);
 		if (Math.abs(zoom - camera.zoom) > 0.00001) {
 			camera.zoom = zoom;
 			camera.updateProjectionMatrix();
@@ -481,7 +499,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		input.reset();
 	}
 
-	const input = bindFlightInput(restart);
+	let remoteMenu: (() => void) | undefined;
+	const input = bindFlightInput(remote ? () => remoteMenu?.() : restart);
 
 	function centerOf(target: Target, result: THREE.Vector3) {
 		result.copy(target.object.position);
@@ -505,8 +524,14 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		return candidate;
 	}
 
-	function updateLock(pilot: Aircraft, dt: number) {
-		const candidate = findForwardTarget(pilot, missile.lockRange, missile.lockDot);
+	function updateLock(pilot: Aircraft, dt: number, targetId?: number) {
+		// Remote pilots select the enemy visible in their locally rendered scene.
+		// The host still checks existence, range, direction, lock duration and ammunition.
+		const selected = targetId === undefined ? undefined : targets.find(target => target.object.id === targetId);
+		const offset = selected ? centerOf(selected, new THREE.Vector3()).sub(pilot.object.position) : undefined;
+		const valid = offset && offset.length() <= missile.lockRange + 80 && offset.length() > selected!.radius
+			&& offset.normalize().dot(pilot.direction) >= Math.cos(Math.PI / 5);
+		const candidate = targetId === undefined ? findForwardTarget(pilot, missile.lockRange, missile.lockDot) : valid ? selected : undefined;
 		if (candidate !== pilot.lockTarget) pilot.lockTime = 0;
 		pilot.lockTarget = candidate;
 		if (!candidate) return;
@@ -514,7 +539,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		pilot.lockTime += dt;
 		if (!wasLocked && pilot.lockTime >= missile.lockTime) {
 			const owner = [...pilots].find((seat) => seat.craft === pilot);
-			if (owner) audio.play('lockConfirmed', undefined, owner.slot);
+			if (owner && owner.slot === 0) audio.play('lockConfirmed', undefined, owner.slot);
 		}
 	}
 
@@ -931,23 +956,13 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 
 	function stepPilot(pilot: Aircraft, dt: number, controls: FlightControls, allowGuns = true) {
 		if (pilot.state !== 'flying') return;
-		pilot.speed = THREE.MathUtils.clamp(pilot.speed + controls.throttle * 36 * dt, 32, 120);
-		const yaw = THREE.MathUtils.clamp(
-			(controls.yaw + controls.roll) * quickTurnRate, -quickTurnRate, quickTurnRate
-		);
-		pilot.object.quaternion.premultiply(turn.setFromAxisAngle(worldUp, yaw * dt));
-		pilot.object.quaternion.multiply(turn.setFromAxisAngle(localRight, -controls.pitch * pitchRate * dt)).normalize();
-		pilot.airframe.rotation.z = THREE.MathUtils.damp(
-			pilot.airframe.rotation.z, maxBank * yaw / quickTurnRate, 9, dt
-		);
-		pilot.direction.copy(forward).applyQuaternion(pilot.object.quaternion);
-		pilot.object.position.addScaledVector(pilot.direction, pilot.speed * dt);
+		moveAircraft(pilot, dt, controls);
 		if (pilot.object.position.y <= groundAt(pilot.object.position.x, pilot.object.position.z) + 1.2) {
 			impact(pilot, pilot.fallVelocity.copy(pilot.direction).multiplyScalar(pilot.speed));
 			return;
 		}
 
-		updateLock(pilot, dt);
+		updateLock(pilot, dt, controls.targetId);
 		pilot.cooldown -= dt;
 		if (allowGuns && pilot.cooldown <= 0 && findForwardTarget(pilot, gun.autoRange, gun.autoDot)) {
 			spawnShot('gun', launchDirection.copy(pilot.object.position).addScaledVector(pilot.direction, 5), pilot.direction);
@@ -1204,8 +1219,10 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			}
 		};
 
-		for (const target of targets) {
-			const center = centerOf(target, targetCenter);
+		const enemies = remote ? renderedEntities().filter(entity => entity.kind === 'enemy').map(entity => entity.position)
+			: targets.map(target => centerOf(target, new THREE.Vector3()));
+		for (const position of enemies) {
+			const center = targetCenter.copy(position);
 			addContact(center, 'enemy');
 			viewPoint.copy(center).applyMatrix4(camera.matrixWorldInverse);
 			if (screenPoint(center, camera)) continue;
@@ -1216,7 +1233,10 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			if (limit <= 0) continue;
 			edges.push({ x: 50 + dx / limit, y: 50 + dy / limit, angle: Math.atan2(dy, dx * camera.aspect) });
 		}
-		for (const ally of aircraft) {
+		if (remote) for (const entity of renderedEntities()) {
+			if (entity.kind === 'ally' && entity.id !== predictedId) addContact(entity.position,'ally');
+		}
+		else for (const ally of aircraft) {
 			if (ally !== craft && ally.state !== 'crashed') addContact(ally.object.position, 'ally');
 		}
 		const radar: Radar = {
@@ -1330,6 +1350,18 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		function drawTarget(target: Target) {
 			draw(target.object, target.health, target.maxHealth, target.damageBar, target.patrol === 'air' ? 4.5 : 10);
 		}
+		if (remote && remoteFrame) {
+			for (const bar of remoteFrame.bars) {
+				const position = screenPoint(aimPoint.fromArray(bar.p), camera);
+				if (!position) continue;
+				const x = snapHud(width * position.x / 100 - 17);
+				const y = snapHud(height * position.y / 100 - 9);
+				context.fillStyle = '#10232c'; context.fillRect(x,y,34,8);
+				context.fillStyle = '#fc655d'; context.fillRect(x+2,y+2,snapHud(30*bar.trail/bar.max),4);
+				context.fillStyle = '#77e46e'; context.fillRect(x+2,y+2,snapHud(30*bar.health/bar.max),4);
+			}
+			return;
+		}
 		for (const craft of aircraft) draw(craft.object, craft.health, playerHealth, craft.damageBar);
 		for (const target of targets) drawTarget(target);
 		for (const wreck of enemyWrecks) drawTarget(wreck.target);
@@ -1420,14 +1452,6 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		context.restore();
 	}
 
-	function drawRemoteText(context: CanvasRenderingContext2D, text: FlightText) {
-		const { width, height } = context.canvas;
-		const label = text.altitude;
-		if (label) drawHudLabel(context, label, width - 6, width < 145 ? 25 : 6, 'right');
-		if (text.hit) drawHudLabel(context, text.hit, width / 2, height * 0.65, 'center', '#a7faed');
-		if (text.message) drawHudLabel(context, text.message, width / 2, height * 0.36, 'center');
-		if (text.warning) drawHudLabel(context, text.warning, width / 2, height * 0.21, 'center', '#ffd6c8', '#652e35');
-	}
 
 	function renderFlightFrame(pilot: Pilot, renderer: THREE.WebGLRenderer, context: CanvasRenderingContext2D) {
 		const view = viewPosition(pilot);
@@ -1440,7 +1464,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		const sourceHeight = context.canvas.height;
 		context.drawImage(renderer.domElement, 0, renderer.domElement.height - sourceHeight, sourceWidth, sourceHeight, 0, 0, width, height);
 		const inMenu = pilot.craft.state === 'ready' || pilot.craft.state === 'returning';
-		if (inMenu && pilot.slot !== 0 && menuLogo.complete && menuLogo.naturalWidth > 0) {
+		if (inMenu && (remote || pilot.slot !== 0) && menuLogo.complete && menuLogo.naturalWidth > 0) {
 			context.save();
 			context.resetTransform();
 			context.imageSmoothingEnabled = false;
@@ -1449,7 +1473,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			context.restore();
 		}
 		if (!inMenu) {
-			const hud = hudFor(pilot);
+			const hud = remote ? replicaHudFor(pilot) : hudFor(pilot);
 			drawNavigation(context, hud, width, height);
 			drawHealthBars(context, pilot.camera, width, height);
 			if (hud.aim) {
@@ -1465,66 +1489,322 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 				context.strokeRect(x - 11, y - 11, 22, 22);
 			}
 		}
-		if (pilot.craft.state === 'flying') drawWeaponCharge(context, pilot.craft, width, height);
-		if (pilot.slot !== 0) drawRemoteText(context, textFor(pilot));
+		if (pilot.craft.state === 'flying' && (!remote || (remoteFrame?.status as FlightStatus | undefined)?.state === 'flying')) drawWeaponCharge(context, pilot.craft, width, height);
+	}
+
+	const assets = new Map<string, { geometry: THREE.BufferGeometry; material: THREE.Material | THREE.Material[] }>();
+	const assetKeys = new Map<THREE.BufferGeometry, Map<THREE.Material | THREE.Material[], string>>();
+	const replica = new THREE.Group();
+	scene.add(replica);
+	const replicaObjects = new Map<number, { mesh: THREE.Mesh; target: VisualState; velocity: THREE.Vector3 }>();
+	let remoteFrame: WorldState | undefined;
+	let replicaEntities: NonNullable<WorldState['entities']> = [];
+	let predictedId = -1;
+	let localTargetId = 0;
+	let localLockTime = 0;
+	let predictionAccumulator = 0;
+	let predictionControls: (() => FlightControls) | undefined;
+	let ownState: NonNullable<WorldState['own']> | undefined;
+	const correction = new THREE.Vector3();
+	const entitySnapshotAt = new WeakMap<Pilot, { key: string; at: number }>();
+	const ownSnapshotAt = new WeakMap<Pilot, { id: number; at: number; state: string }>();
+	let sequence = 0;
+	let lastRemoteAt = 0;
+	let assetsReady = false;
+	const replicaPosition = new THREE.Vector3();
+	const replicaRotation = new THREE.Quaternion();
+	const replicaScale = new THREE.Vector3();
+
+	function registerAsset(key: string, mesh: THREE.Mesh) {
+		assets.set(key, { geometry: mesh.geometry, material: mesh.material });
+		const materials = assetKeys.get(mesh.geometry) ?? new Map();
+		materials.set(mesh.material, key);
+		assetKeys.set(mesh.geometry, materials);
+	}
+
+	function buildAssets() {
+		for (const kind of models) {
+			const model = templates.get(kind)!;
+			for (const [suffix, root] of [['normal', model], ['parts', detailedFlightModel(model)]] as const) {
+				let index = 0;
+				root?.traverse((object) => {
+					if (object instanceof THREE.Mesh) registerAsset(kind + '/' + suffix + '/' + index++, object);
+				});
+			}
+		}
+		for (const [key, geometry, material] of [
+			['gun', shotGeometry, shotMaterial], ['enemyGun', shotGeometry, enemyGunMaterial],
+			['missile', missileGeometry, missileMaterial], ['enemyMissile', missileGeometry, enemyMissileMaterial],
+			['torpedo', torpedoGeometry, torpedoMaterial], ['flare', flareGeometry, flareMaterial]
+		] as const) registerAsset(key, new THREE.Mesh(geometry, material));
+		assetsReady = true;
+		if (remoteFrame) {
+			const pending = remoteFrame;
+			remoteFrame = undefined;
+			receiveWorld(pending);
+		}
+	}
+
+	function snapshotFor(pilot: Pilot): WorldState {
+		scene.updateMatrixWorld(true);
+		const visuals: VisualState[] = [];
+		scene.traverseVisible((object) => {
+			if (!(object instanceof THREE.Mesh) || object instanceof THREE.InstancedMesh) return;
+			const asset = assetKeys.get(object.geometry)?.get(object.material);
+			if (!asset) return;
+			object.matrixWorld.decompose(replicaPosition, replicaRotation, replicaScale);
+			visuals.push({
+				id: object.id, asset,
+				p: replicaPosition.toArray().map((value) => Math.round(value * 1000) / 1000),
+				q: replicaRotation.toArray().map((value) => Math.round(value * 10000) / 10000),
+				s: replicaScale.toArray().map((value) => Math.round(value * 1000) / 1000)
+			});
+		});
+		const bars: WorldState['bars'] = [];
+		const addBar = (object: THREE.Object3D, health: number, max: number, bar: DamageBar | undefined, elevation: number) => {
+			if (!bar || hudTime - bar.at >= damageBarDuration) return;
+			bars.push({p:object.position.clone().addScaledVector(worldUp,elevation).toArray(),health,max,
+				trail:trailingHealth(bar,health,hudTime)});
+		};
+		for (const craft of aircraft) addBar(craft.object,craft.health,playerHealth,craft.damageBar,4.5);
+		for (const target of [...targets,...enemyWrecks.map(wreck=>wreck.target)]) addBar(
+			target.object,target.health,target.maxHealth,target.damageBar,target.patrol==='air'?4.5:10);
+		const craft = pilot.watching ?? pilot.craft;
+		const previous = ownSnapshotAt.get(pilot);
+		const controlled = !pilot.watching && craft.state === 'flying';
+		const ownIds = new Set<number>();
+		if (controlled) craft.object.traverse(object => ownIds.add(object.id));
+		const refreshOwn = !previous || previous.id !== craft.object.id || previous.state !== craft.state || hudTime - previous.at >= 0.2;
+		const ownVisuals = controlled ? visuals.filter(item => ownIds.has(item.id)) : [];
+		if (controlled) for (let i = visuals.length - 1; i >= 0; i--) if (ownIds.has(visuals[i].id)) visuals.splice(i,1);
+		if (refreshOwn) ownSnapshotAt.set(pilot,{id:craft.object.id,at:hudTime,state:craft.state});
+		const entities = [
+				...targets.map(target => ({object:target.object,center:centerOf(target,new THREE.Vector3()),kind:'enemy' as const,radius:target.radius})),
+				...[...aircraft].filter(craft=>craft.health>0).map(craft=>({object:craft.object,center:craft.object.position.clone(),kind:'ally' as const,radius:4}))
+			].flatMap(entity=>{
+				let mesh: THREE.Mesh | undefined;
+				entity.object.traverseVisible(object=>{if(!mesh && object instanceof THREE.Mesh && assetKeys.get(object.geometry)?.has(object.material))mesh=object;});
+				return mesh ? [{id:entity.object.id,visual:mesh.id,center:entity.center.applyMatrix4(mesh.matrixWorld.clone().invert()).toArray().map(value=>Math.round(value*1000)/1000),kind:entity.kind,radius:entity.radius}] : [];
+			});
+		const entityKey = JSON.stringify(entities);
+		const priorEntities = entitySnapshotAt.get(pilot);
+		const refreshEntities = !priorEntities || priorEntities.key !== entityKey || hudTime - priorEntities.at >= 1;
+		if (refreshEntities) entitySnapshotAt.set(pilot,{key:entityKey,at:hudTime});
+		return {
+			type: 'world', version: 1, sequence: ++sequence, time, hudTime, bars,
+			controlled: controlled ? craft.object.id : undefined,
+			own: controlled && refreshOwn ? { id: craft.object.id, at: hudTime, p: craft.object.position.toArray(), q: craft.object.quaternion.toArray(), speed: craft.speed, bank: craft.airframe.rotation.z, visuals: ownVisuals } : undefined,
+			smoke: [...damagedAircraft.keys()].map((object) => ({
+				p: object.position.toArray(), direction: forward.clone().applyQuaternion(object.quaternion).toArray()
+			})),
+			visuals,
+			view: { p: controlled ? [] : viewPosition(pilot).toArray(), direction: controlled ? [] : craft.direction.toArray(), state: craft.state, speed: craft.speed, zoom: pilot.camera.zoom },
+			player: {
+				health: pilot.craft.health, missiles: pilot.craft.missiles, torpedoes: pilot.craft.torpedoes,
+				nextMissile: pilot.craft.nextMissile, nextTorpedo: pilot.craft.nextTorpedo, nextFlare: pilot.craft.nextFlare
+			},
+			entities: refreshEntities ? entities : undefined,
+			allies: [...aircraft].filter(craft=>craft.health>0 && (craft.state==='flying'||craft.state==='complete')).length,
+			status: { state: pilot.craft.state, canStart: false, text: textFor(pilot) }
+		};
+	}
+
+	function receiveWorld(frame: WorldState) {
+		if (!remote || frame.version !== 1 || (remoteFrame && frame.sequence <= remoteFrame.sequence)) return;
+		const initial = !remoteFrame || predictedId !== (frame.controlled ?? -1);
+		const snapshotInterval = remoteFrame ? THREE.MathUtils.clamp(frame.hudTime - remoteFrame.hudTime,0.02,0.2) : 0.05;
+		remoteFrame = frame;
+		if (frame.entities) replicaEntities = frame.entities;
+		lastRemoteAt = performance.now();
+		if (!assetsReady) return;
+		time = frame.time;
+		hudTime = frame.hudTime;
+		battleStarted = frame.view.state !== 'ready' && frame.view.state !== 'returning';
+		Object.assign(local.craft, frame.player);
+		local.craft.state = frame.view.state as FlightStatus['state'];
+		if (initial) { ownState = undefined; predictionAccumulator = 0; correction.set(0,0,0); localTargetId=0; localLockTime=0; }
+		if (frame.own) {
+			const error = new THREE.Vector3().fromArray(frame.own.p).sub(local.craft.object.position);
+			if (initial || !ownState || error.length() > 120) {
+				ownState = frame.own;
+				local.craft.airframe.rotation.z = frame.own.bank;
+				local.craft.object.position.fromArray(frame.own.p);
+				local.craft.object.quaternion.fromArray(frame.own.q).normalize();
+				local.craft.speed = frame.own.speed;
+				correction.set(0,0,0);
+			} else if (error.length() > 30) {
+				correction.copy(error);
+				local.craft.object.quaternion.slerp(new THREE.Quaternion().fromArray(frame.own.q).normalize(),0.25);
+				local.craft.speed = frame.own.speed;
+			} else correction.set(0,0,0);
+			local.craft.direction.copy(forward).applyQuaternion(local.craft.object.quaternion);
+		}
+		predictedId = frame.controlled ?? -1;
+		if (predictedId < 0) {
+			ownState = undefined;
+			correction.set(0,0,0);
+			local.craft.direction.fromArray(frame.view.direction).normalize();
+			local.craft.speed = frame.view.speed;
+		}
+		if (predictedId < 0 && (initial || local.craft.object.position.distanceToSquared(replicaPosition.fromArray(frame.view.p)) > 160 ** 2)) {
+			local.craft.object.position.fromArray(frame.view.p);
+			local.camera.position.copy(local.craft.object.position).add(cameraOffset);
+		}
+		const ownVisuals = ownState?.visuals ?? [];
+		const present = new Set<number>();
+		for (const visual of [...frame.visuals,...ownVisuals]) {
+			present.add(visual.id);
+			let item = replicaObjects.get(visual.id);
+			if (!item) {
+				const asset = assets.get(visual.asset);
+				if (!asset) continue;
+				const mesh = new THREE.Mesh(asset.geometry, asset.material);
+				mesh.position.fromArray(visual.p);
+				mesh.quaternion.fromArray(visual.q).normalize();
+				mesh.scale.fromArray(visual.s);
+				replica.add(mesh);
+				item = { mesh, target: visual, velocity: new THREE.Vector3() };
+				replicaObjects.set(visual.id, item);
+			}
+			item.velocity.fromArray(visual.p).sub(replicaPosition.fromArray(item.target.p)).divideScalar(snapshotInterval);
+			if (item.velocity.length() > 250) item.velocity.set(0,0,0);
+			item.target = visual;
+		}
+		for (const [id, item] of replicaObjects) {
+			if (!present.has(id)) {
+				replica.remove(item.mesh);
+				replicaObjects.delete(id);
+			}
+		}
+	}
+
+	function stepReplica(dt: number) {
+		waterEffects.step(dt);
+		missileSmoke.step(dt);
+		if (!remoteFrame) return;
+		const elapsed = Math.min(0.1, Math.max(0, (performance.now() - lastRemoteAt) / 1000));
+		time = remoteFrame.time + elapsed;
+		for (const emitter of remoteFrame.smoke) {
+			if (Math.random() < dt / 0.09) missileSmoke.emit(replicaPosition.fromArray(emitter.p),desired.fromArray(emitter.direction));
+		}
+		const predicting = predictedId >= 0 && ownState;
+		if (predicting) {
+			predictionAccumulator += dt;
+			const controls = predictionControls?.() ?? input.read();
+			while (predictionAccumulator >= tick) {
+				moveAircraft(local.craft,tick,controls);
+				predictionAccumulator -= tick;
+			}
+			const amount = 1 - Math.exp(-6 * dt);
+			local.craft.object.position.addScaledVector(correction,amount);
+			correction.multiplyScalar(1-amount);
+		}
+		const ownIds = new Set(ownState?.visuals.map(visual => visual.id));
+		const rotationDelta = new THREE.Quaternion();
+		if (ownState) rotationDelta.copy(local.craft.object.quaternion)
+			.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0,0,1), local.craft.airframe.rotation.z - ownState.bank))
+			.multiply(new THREE.Quaternion().fromArray(ownState.q).invert());
+		for (const { mesh, target, velocity } of replicaObjects.values()) {
+			if (ownState && ownIds.has(target.id)) {
+				mesh.position.fromArray(target.p).sub(new THREE.Vector3().fromArray(ownState.p)).applyQuaternion(rotationDelta).add(local.craft.object.position);
+				mesh.quaternion.fromArray(target.q).premultiply(rotationDelta).normalize();
+				mesh.scale.fromArray(target.s);
+				continue;
+			}
+			mesh.position.lerp(replicaPosition.fromArray(target.p).addScaledVector(velocity,elapsed), 1 - Math.exp(-35 * dt));
+			mesh.quaternion.slerp(replicaRotation.fromArray(target.q).normalize(), 1 - Math.exp(-35 * dt));
+			mesh.scale.copy(replicaScale.fromArray(target.s));
+			if (target.asset === 'missile' || target.asset === 'enemyMissile') {
+				if (Math.random() < dt * 25) missileSmoke.emit(mesh.position, forward.clone().applyQuaternion(mesh.quaternion));
+			}
+		}
+		if (predictedId < 0) local.craft.object.position.lerp(replicaPosition.fromArray(remoteFrame.view.p)
+			.addScaledVector(local.craft.direction, remoteFrame.view.state === 'flying' ? remoteFrame.view.speed * elapsed : 0), 1 - Math.exp(-35 * dt));
+		updateReplicaLock(dt);
+	}
+
+	function renderedEntities() {
+		return replicaEntities.flatMap(entity=>{
+			const item=replicaObjects.get(entity.visual);
+			if(!item)return [];
+			item.mesh.updateMatrixWorld(true);
+			return [{...entity,position:new THREE.Vector3().fromArray(entity.center).applyMatrix4(item.mesh.matrixWorld)}];
+		});
+	}
+
+	function updateReplicaLock(dt: number) {
+		let candidate=0;
+		let alignment=missile.lockDot;
+		const entities=renderedEntities();
+		const previous=entities.find(entity=>entity.kind==='enemy' && entity.id===localTargetId);
+		if(previous && predictedId>=0 && local.craft.state==='flying') {
+			const delta=previous.position.clone().sub(local.craft.object.position);
+			const distance=delta.length();
+			const score=distance>0?delta.dot(local.craft.direction)/distance:0;
+			if(distance<=missile.lockRange+10 && distance>previous.radius && score>=missile.lockDot-0.005) {
+				candidate=previous.id;
+				alignment=score+0.01;
+			}
+		}
+		if(predictedId>=0 && local.craft.state==='flying') for(const entity of entities) {
+			if(entity.kind!=='enemy')continue;
+			const delta=entity.position.clone().sub(local.craft.object.position);
+			const distance=delta.length();
+			if(distance>missile.lockRange || distance<=entity.radius)continue;
+			const score=delta.dot(local.craft.direction)/distance;
+			if(score>alignment){alignment=score;candidate=entity.id;}
+		}
+		if(candidate!==localTargetId){localTargetId=candidate;localLockTime=0;}
+		if(!candidate)return;
+		const locked=localLockTime>=missile.lockTime;
+		localLockTime+=dt;
+		if(!locked && localLockTime>=missile.lockTime)audio.play('lockConfirmed');
+	}
+
+	function replicaHudFor(pilot: Pilot): FlightHud {
+		const target=renderedEntities().find(entity=>entity.kind==='enemy' && entity.id===localTargetId);
+		return {
+			...navigationFor(pilot),allies:remoteFrame?.allies ?? 0,
+			lock:!target?'searching':localLockTime>=missile.lockTime?'locked':'acquiring',
+			aim:pilot.craft.state==='flying'?screenPoint(aimPoint.copy(pilot.craft.object.position).addScaledVector(pilot.craft.direction,70),pilot.camera):undefined,
+			marker:target?screenPoint(target.position,pilot.camera):undefined
+		};
+	}
+
+	function playRemoteSound(event: SoundEvent, slot: number) {
+		if (event.effect === 'lockConfirmed') return;
+		if (!remote || (event.slot !== undefined && event.slot !== slot) || (remoteFrame && remoteFrame.hudTime - event.at > 0.5)) return;
+		audio.play(event.effect as Effect, event.position ? replicaPosition.fromArray(event.position) : undefined, 0, event.intensity);
+		if (event.effect === 'waterImpact' && event.position) waterEffects.splash(event.position[0], event.position[2], 4);
 	}
 
 	function joinPilot(slot: number, controls: () => FlightControls) {
 		const model = templates.get('player');
 		if (!model || pilots.size >= 4) throw Error('플레이어 슬롯을 열 수 없습니다.');
-		const surface = document.createElement('canvas');
-		surface.width = rasterWidth;
-		surface.height = rasterHeight;
-		const context = surface.getContext('2d');
-		if (!context) throw Error('원격 출력 캔버스를 열 수 없습니다.');
-		context.setTransform(0.5, 0, 0, 0.5, 0, 0);
-		context.imageSmoothingEnabled = false;
-
 		const pilot = createPilot(slot, controls);
-		pilot.camera.aspect = surface.width / surface.height;
-		pilot.camera.updateProjectionMatrix();
 		pilot.craft.object.add(pilot.craft.airframe);
 		resetPilot(pilot, model, local.craft.object.position);
-		if (returnFlight) {
-			prepareReturn(pilot);
-			pilot.returnFrom.copy(returnFlight.origin);
-		} else if (battleStarted) pilot.craft.state = targets.length ? 'flying' : 'complete';
+		if (returnFlight) prepareReturn(pilot);
+		else if (battleStarted) pilot.craft.state = targets.length ? 'flying' : 'complete';
 		aircraft.add(pilot.craft);
-		const stream = surface.captureStream(displayFps);
-		audio.addRemote(slot, pilot.craft.object.position, stream);
-		const viewRenderer = separateViews ? new THREE.WebGLRenderer({ antialias: false }) : undefined;
-		if (viewRenderer) {
-			viewRenderer.shadowMap.enabled = false;
-			viewRenderer.shadowMap.autoUpdate = false;
-		}
-		viewRenderer?.setSize(surface.width, surface.height, false);
-		pilot.output = { canvas: surface, context, stream, renderer: viewRenderer };
 		pilots.add(pilot);
 		scene.add(pilot.craft.object);
-		return { stream, resize(width: number, height: number) {
-			const raster = fitFlightRaster(width, height);
-			if (surface.width !== raster.width || surface.height !== raster.height) {
-				surface.width = raster.width;
-				surface.height = raster.height;
-				viewRenderer?.setSize(raster.width, raster.height, false);
-				context.setTransform(0.5, 0, 0, 0.5, 0, 0);
-				context.imageSmoothingEnabled = false;
+		let closed = false;
+		return {
+			snapshot: () => snapshotFor(pilot),
+			resize(width: number, height: number) {
+				pilot.camera.aspect = width / height;
+				pilot.camera.updateProjectionMatrix();
+			},
+			close() {
+				if (closed) return;
+				closed = true;
+				pilots.delete(pilot);
+				if (battleStarted && pilot.craft.state === 'flying') reserves.add(pilot.craft);
+				else if (battleStarted) retired.add(pilot.craft);
+				else removeAircraft(pilot.craft);
 			}
-			pilot.camera.aspect = width / height;
-			pilot.camera.updateProjectionMatrix();
-		}, close: () => {
-			pilots.delete(pilot);
-			audio.removeRemote(slot);
-			if (battleStarted && pilot.craft.state === 'flying') {
-				pilot.craft.wingLane = slot - 1;
-				pilot.craft.wingBreakUntil = 0;
-				reserves.add(pilot.craft);
-			}
-			else if (battleStarted) retired.add(pilot.craft);
-			else removeAircraft(pilot.craft);
-			stream.getTracks().forEach((track) => track.stop());
-			viewRenderer?.dispose();
-		} };
+		};
 	}
 
 	function resize() {
@@ -1554,6 +1834,10 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		lastFrame = now;
 		accumulator += dt;
 		const controls = input.read();
+		if (remote) {
+			accumulator = 0;
+			stepReplica(dt);
+		}
 		while (accumulator >= tick) {
 			step(tick, controls);
 			simulationSteps++;
@@ -1570,26 +1854,10 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		);
 		for (const pilot of pilots) updateCamera(pilot, dt);
 		const terrainEnd = profiler.enabled ? performance.now() : 0;
-		const multiplayer = pilots.size > 1;
-		const drawFrame = now >= nextRemoteFrame;
-		if (drawFrame) {
-			const interval = 1000 / displayFps;
-			nextRemoteFrame = now - Math.min(now - nextRemoteFrame, interval) % interval + interval;
-			renderer.setViewport(0, 0, canvas.width, canvas.height);
-			renderFlightFrame(local, renderer, localOutput!);
-		}
+		renderer.setViewport(0, 0, canvas.width, canvas.height);
+		renderFlightFrame(local, renderer, localOutput!);
 		const localEnd = profiler.enabled ? performance.now() : 0;
-		let remoteViews = 0;
-		if (multiplayer && drawFrame) {
-			for (const pilot of pilots) {
-				if (!pilot.output) continue;
-				const { canvas: surface, context, renderer: ownRenderer } = pilot.output;
-				const outputRenderer = ownRenderer ?? renderer;
-				outputRenderer.setViewport(0, 0, surface.width, surface.height);
-				renderFlightFrame(pilot, outputRenderer, context);
-				remoteViews++;
-			}
-		}
+		const remoteViews = 0;
 		if (profiler.enabled) {
 			const finished = performance.now();
 			profiler.frame({
@@ -1600,7 +1868,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			});
 		}
 		if (now - lastReport >= 100) {
-			report({ state: local.craft.state, canStart: !returnFlight && !battleStarted && !targets.length, text: textFor(local) });
+			report(remote && remoteFrame ? remoteFrame.status as FlightStatus : { state: local.craft.state, canStart: !returnFlight && !battleStarted && !targets.length, text: textFor(local) });
 			lastReport = now;
 		}
 		frameId = requestAnimationFrame(frame);
@@ -1634,13 +1902,22 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		if (!active) return;
 		local.craft.object.add(local.craft.airframe);
 		resetPilot(local, templates.get('player')!, local.craft.object.position.clone());
-		spawnReserveAircraft(local.craft.object.position);
+		if (remote) {
+			local.craft.object.removeFromParent();
+			local.craft.state = 'ready';
+		} else spawnReserveAircraft(local.craft.object.position);
+		buildAssets();
 		frameId = requestAnimationFrame(frame);
 	}).catch((error: unknown) => {
 		if (active) fail(error);
 	});
 
-	return { startEncounter, restart, joinPilot, configureInput: input.configure, suspendInput: input.suspend, dispose() {
+	return { startEncounter, restart, joinPilot, receiveWorld, playRemoteSound,
+		remoteTargetId: () => localTargetId,
+		setRemoteMenu(open: () => void) { remoteMenu = open; },
+		setPredictionControls(read: () => FlightControls) { predictionControls = read; },
+		readControls: input.read, unlockAudio: audio.unlock,
+		onSound(listener: (event: SoundEvent) => void) { soundListeners.add(listener); return () => { soundListeners.delete(listener); }; }, configureInput: input.configure, suspendInput: input.suspend, dispose() {
 		active = false;
 		profiler.dispose();
 		cancelAnimationFrame(frameId);
@@ -1662,8 +1939,6 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		clearReserveAircraft();
 		for (const pilot of pilots) {
 			pilot.craft.wreckage.clear();
-			pilot.output?.stream.getTracks().forEach((track) => track.stop());
-			pilot.output?.renderer?.dispose();
 		}
 		renderer.dispose();
 	} };

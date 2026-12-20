@@ -1,0 +1,17 @@
+--- a/src/lib/services/global.svelte.ts
++++ b/src/lib/services/global.svelte.ts
+@@ -601,7 +601,13 @@
+         if (params.target?.toLowerCase() === 'remoteplay') {
+             const server = new URL(decodeURIComponent(params.server));
+             if (!['http:', 'https:'].includes(server.protocol) || ! /^[a-f0-9]{12}$/.test(params.room ?? '')) throw Error('Invalid remote-play invitation');
+-            remotePlay.target = { server: server.origin, roomId: params.room }; remotePlay.receiverVisit = true; SubAct.value = 'iframe'; isCleanScreen.value = false;
++            let moduleUrl: string | undefined;
++            if (params.participant) {
++                const participant = new URL(decodeURIComponent(params.participant));
++                if (!['http:', 'https:'].includes(participant.protocol) || participant.username || participant.password) throw Error('Invalid participant URL');
++                moduleUrl = participant.href;
++            }
++            remotePlay.target = { server: server.origin, roomId: params.room, ...(moduleUrl ? { moduleUrl } : {}) }; remotePlay.receiverVisit = true; SubAct.value = 'iframe'; isCleanScreen.value = false;
+             if (isSmallScreen.value) { MainAct.value = 'base'; SecondLayer.value = 'none'; isMenuExpanded.value = 'shrink'; }
+             return;
+         }
