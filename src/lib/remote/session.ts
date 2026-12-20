@@ -1,3 +1,4 @@
+import { readControllerMenu, type ControllerMenu, type ControllerCommand } from './controller-menu';
 import { validAttitude, anchoredAttitude, horizontalAttitude, type Attitude } from '../flight/attitude';
 import { mergeControls } from './controls';
 import type { WorldState, SoundEvent } from './state-protocol';
@@ -56,7 +57,7 @@ type HostRoom = {
 
 type Peer = {
 	id: string; pc: RTCPeerConnection; generation: number;
-	slot: number; controller: boolean; anchor?: CraftAttitude; calibration?: number; controllerSequence?: number; controllerSentAt?: number; controllerForwarded?: string; pairingToken?: string; state?: RTCDataChannel; events?: RTCDataChannel; input: ReturnType<typeof readInput>; output?: PilotOutput; viewerReady: boolean; restartPending?: boolean; offering?: boolean; timer?: ReturnType<typeof setTimeout>;
+	slot: number; controller: boolean; menu?: ControllerMenu; statusPacket?: string; anchor?: CraftAttitude; calibration?: number; controllerSequence?: number; controllerSentAt?: number; controllerForwarded?: string; pairingToken?: string; state?: RTCDataChannel; events?: RTCDataChannel; input: ReturnType<typeof readInput>; output?: PilotOutput; viewerReady: boolean; restartPending?: boolean; offering?: boolean; timer?: ReturnType<typeof setTimeout>;
 };
 
 function randomCode(bytes: number) {
@@ -201,7 +202,9 @@ export async function openSkyRoom(
 	onClose: (reason: string) => void,
 	subscribeSound: (listener: (event: SoundEvent) => void) => () => void,
 	setController: (read: () => FlightControls) => void,
-	localAttitude: () => CraftAttitude
+	localAttitude: () => CraftAttitude,
+	getControllerMenu: () => ControllerMenu,
+	controllerCommand: (action: ControllerCommand) => void
 ) {
 	const roomId = randomCode(6);
 	let mobileUrl: string;
@@ -279,7 +282,12 @@ export async function openSkyRoom(
 	const stateTimer = setInterval(() => {
 		for (const peer of peers.values()) {
 			if(peer.controller) {
-				if(peer.events?.readyState==='open' && peer.events.bufferedAmount<8192 && performance.now()-(peer.controllerSentAt??0)>1000) {peer.events.send(JSON.stringify({type:'controller-status',slot:peer.slot}));peer.controllerSentAt=performance.now();}
+				const owner=[...peers.values()].find(owner=>!owner.controller&&owner.slot===peer.slot);
+				const menu=peer.slot===0?getControllerMenu():owner?.menu;
+				const packet=JSON.stringify({type:'controller-status',slot:peer.slot,menu});
+				if(peer.events?.readyState==='open' && peer.events.bufferedAmount<8192 && (peer.statusPacket!==packet || performance.now()-(peer.controllerSentAt??0)>1000)) {
+					peer.events.send(packet);peer.controllerSentAt=performance.now();peer.statusPacket=packet;
+				}
 				continue;
 			}
 			const controller=controllerFor(peer.slot);
@@ -345,6 +353,16 @@ export async function openSkyRoom(
 			if (typeof raw !== 'string' || raw.length > 4096) return;
 			const message = parse(raw);
 			if (message?.type === 'actions') input.receive(raw);
+			if (message?.type === 'controller-menu' && !peer.controller) peer.menu=readControllerMenu(message.menu);
+			if (message?.type === 'controller-command' && peer.controller) {
+				const owner=[...peers.values()].find(owner=>!owner.controller&&owner.slot===peer.slot);
+				const menu=peer.slot===0?getControllerMenu():owner?.menu;
+				const action=menu?.actions.find(action=>action.id===message.action&&!action.disabled);
+				if(action){
+					if(peer.slot===0)controllerCommand(action.id);
+					else if(owner?.events?.readyState==='open')owner.events.send(JSON.stringify({type:'controller-command',action:action.id}));
+				}
+			}
 			if (message?.type === 'chat') void publishChat(peer.slot, message.text, message.name).catch(() => {});
 		};
 		peer.timer = setTimeout(() => {
@@ -450,6 +468,9 @@ export async function openSkyRoom(
 
 export async function joinStateRoom(ember: EmberModule, options: {
 	controllerToken?: string;
+	menu?: () => ControllerMenu;
+	onMenu?: (menu: ControllerMenu) => void;
+	onCommand?: (action: ControllerCommand) => void;
 	paired?: (url: string) => void;
 	controllerInput?: (controls: FlightControls) => void;
 	read: () => FlightControls;
@@ -463,6 +484,7 @@ export async function joinStateRoom(ember: EmberModule, options: {
 	let host = '', generation = 0, slot = 0, inputSequence = 0, controllerSequence = -1;
 	let state: RTCDataChannel | undefined, events: RTCDataChannel | undefined;
 	let closed = false, lastWorldAt = performance.now();
+	let lastMenu='',lastMenuAt=0;
 	let lastActions = '';
 	let lastInput = '', lastInputAt = 0;
 	const send = (data: unknown) => {
@@ -472,6 +494,10 @@ export async function joinStateRoom(ember: EmberModule, options: {
 	const signal = (value: unknown) => send({type:'signal',generation,signal:value});
 	const timer = setInterval(() => {
 		if (closed) return;
+if(options.menu && events?.readyState==='open' && events.bufferedAmount<8192){
+			const encoded=JSON.stringify(options.menu());
+			if(encoded!==lastMenu||performance.now()-lastMenuAt>1000){events.send(JSON.stringify({type:'controller-menu',menu:JSON.parse(encoded)}));lastMenu=encoded;lastMenuAt=performance.now();}
+		}
 		const controls = document.hidden ? neutral : options.read();
 		const encoded = JSON.stringify(controls);
 		const now = performance.now();
@@ -538,7 +564,9 @@ export async function joinStateRoom(ember: EmberModule, options: {
 			}
 			if (packet.type === 'controller-status' && options.controllerToken) {
 				lastWorldAt=performance.now();options.status('PC 컨트롤러 연결됨',true);
+				const menu=readControllerMenu(packet.menu);if(menu)options.onMenu?.(menu);
 			}
+			if(packet.type==='controller-command'){const action=options.menu?.().actions.find(action=>action.id===packet.action&&!action.disabled);if(action)options.onCommand?.(action.id);}
 			if (packet.type === 'controller-input' && Number.isSafeInteger(packet.sequence) && Number(packet.sequence)>controllerSequence) {
 				controllerSequence=Number(packet.sequence);
 				const controls=parse(packet.controls);
@@ -574,5 +602,5 @@ export async function joinStateRoom(ember: EmberModule, options: {
 		for (const event of queued.splice(0)) receive(event);
 		if (closed) throw Error('Ember 방 연결이 종료됐습니다.');
 	} catch (error) { close(); throw error; }
-	return { close };
+	return { close, command(action: ControllerCommand) { if(events?.readyState==='open' && events.bufferedAmount<8192)events.send(JSON.stringify({type:'controller-command',action})); } };
 }

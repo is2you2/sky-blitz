@@ -4,6 +4,7 @@
 	import { startTraining, type FlightStatus } from '../flight/training';
 	import { joinStateRoom, neutral } from './session';
 	import { sensorContextHint } from './sensor-context';
+	import type { ControllerMenu, ControllerCommand } from './controller-menu';
 	import Invite from './Invite.svelte';
 	import { mergeControls } from './controls';
 	import { connectEmberModule } from './ember-sdk';
@@ -40,6 +41,20 @@
 		const bounds=element.getBoundingClientRect();
 		left={x:Math.max(-1,Math.min(1,(event.clientX-bounds.left)/bounds.width*2-1)),y:Math.max(-1,Math.min(1,(event.clientY-bounds.top)/bounds.height*2-1))};
 	}
+	function controllerMenu(): ControllerMenu {
+		if(pairingOpen)return {view:'controller',actions:[{id:'back',label:'메인 메뉴로'}]};
+		if(status?.state==='ready'||status?.state==='returning')return {view:'main',actions:[
+			{id:'start',label:'게임 시작',disabled:true},
+			{id:'controller',label:'휴대폰 컨트롤러 연결'},
+			{id:'controls',label:'조작 정보'}
+		]};
+		return {view:'play',actions:[]};
+	}
+	function handleControllerCommand(action: ControllerCommand) {
+		if(action==='back')pairingOpen=false;
+		if(action==='controller')pairingOpen=true;
+	}
+
 	onMount(()=>{
 		secureContext=window.isSecureContext;
 		let stopped=false;
@@ -77,6 +92,7 @@
 			});
 			const joined=await joinStateRoom(api,{
 				read:()=>readControls(false),
+				menu:controllerMenu,onCommand:handleControllerCommand,
 				paired:url=>{controllerUrl=url;},
 				controllerInput:controls=>{pairedInput=controls;pairedAt=performance.now();},
 				world:state=>game?.receiveWorld(state),

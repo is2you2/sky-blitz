@@ -42,6 +42,19 @@ export const tiltSteering = {
 	turnRate: 2.1
 };
 
+export function steeringSensitivity(value: number): number {
+	return Number.isFinite(value) ? Math.round(Math.max(1,Math.min(4,value))*10)/10 : 1;
+}
+
+export function amplifyTilt(value: Quaternion, multiplier: number): Quaternion {
+	const q=value.clone().normalize();
+	if(q.w<0)q.set(-q.x,-q.y,-q.z,-q.w);
+	const length=Math.hypot(q.x,q.y,q.z);
+	if(length<1e-8)return new Quaternion();
+	const angle=2*Math.atan2(length,q.w)*steeringSensitivity(multiplier);
+	return new Quaternion().setFromAxisAngle(new Vector3(q.x/length,q.y/length,q.z/length),angle).normalize();
+}
+
 /** A face-up phone is a level aircraft, not the camera's downward-facing -90° frame. */
 export function aircraftSensorAttitude(pose: Quaternion): Quaternion {
 	return pose.clone().multiply(phoneToAircraft.clone().invert()).normalize();
@@ -86,17 +99,18 @@ export function createTiltSteering() {
 		alignFront(pose: Quaternion) {
 			align(pose);
 		},
-		update(pose: Quaternion, dt: number): Attitude {
+		update(pose: Quaternion, dt: number, sensitivity = 1): Attitude {
 			const aircraft = observe(pose);
 			const deviation = neutralHeading.clone().invert().multiply(observedHeading);
 			const raw = 2 * Math.atan2(deviation.y,deviation.w);
-			const angle = Math.atan2(Math.sin(raw),Math.cos(raw));
+			const gain=steeringSensitivity(sensitivity);
+			const angle = Math.atan2(Math.sin(raw),Math.cos(raw))*gain;
 			const input = Math.sign(angle) * Math.min(1,Math.max(0,
 				(Math.abs(angle)-tiltSteering.deadzone)/(tiltSteering.fullTurn-tiltSteering.deadzone)));
 			heading += input * tiltSteering.turnRate * Math.max(0,Math.min(0.1,dt));
 			heading = Math.atan2(Math.sin(heading),Math.cos(heading));
 			const tilt = neutralTilt.clone().invert().multiply(observedHeading.clone().invert().multiply(aircraft));
-			return new Quaternion().setFromAxisAngle(up,heading).multiply(tilt).normalize().toArray() as Attitude;
+			return new Quaternion().setFromAxisAngle(up,heading).multiply(amplifyTilt(tilt,gain)).normalize().toArray() as Attitude;
 		}
 	};
 }

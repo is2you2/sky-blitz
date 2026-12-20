@@ -7,7 +7,7 @@ import { Quaternion, Vector3 } from 'three';
 const source = ts.transpileModule(readFileSync(new URL('../src/lib/flight/attitude.ts',import.meta.url),'utf8'), {
 	compilerOptions:{target:ts.ScriptTarget.ESNext,module:ts.ModuleKind.ESNext}
 }).outputText.replace("from 'three'",`from '${import.meta.resolve('three')}'`);
-const { createTiltSteering, sensorAttitude, horizontalAttitude, anchoredAttitude, followAttitude, tiltSteering } = await import('data:text/javascript,'+encodeURIComponent(source));
+const { createTiltSteering, sensorAttitude, horizontalAttitude, anchoredAttitude, followAttitude, tiltSteering, steeringSensitivity } = await import('data:text/javascript,'+encodeURIComponent(source));
 const forward = q => new Vector3(0,0,-1).applyQuaternion(new Quaternion().fromArray(q));
 const close = (a,b,tolerance=1e-6) => assert.ok(new Quaternion().fromArray(a).angleTo(new Quaternion().fromArray(b))<tolerance);
 const level = q => {
@@ -116,4 +116,28 @@ test('a 30-degree pitch grip stays level and pitch deviations still steer up and
 		assert.ok(forward(steering.update(pose(-10),0)).y<-.1);
 		close(steering.update(pose(),0),[0,0,0,1]);
 	}
+});
+
+
+test('sensitivity scales neutral-relative pitch to 90 degrees at 2x and 4x without changing the grip zero',()=>{
+	for(const [gain,hand] of [[1,90],[2,45],[4,22.5],[2.5,36]]){
+		const steering=createTiltSteering();const neutral=sensorAttitude(0,30,0,0);steering.calibrate(neutral);
+		close(steering.update(neutral,0,gain),[0,0,0,1]);
+		const target=steering.update(sensorAttitude(0,30+hand,0,0),0,gain);
+		assert.ok(forward(target).y>0.999999);
+		steering.alignFront(sensorAttitude(0,30+hand,0,0));
+		close(steering.update(sensorAttitude(0,30+hand,0,0),0,gain),[0,0,0,1]);
+	}
+	assert.equal(steeringSensitivity(.1),1);assert.equal(steeringSensitivity(6),4);
+	assert.equal(steeringSensitivity(2.34),2.3);assert.equal(steeringSensitivity(NaN),1);
+});
+
+
+test('controller menus accept known commands and reject malformed or duplicate commands',async()=>{
+	const source=ts.transpileModule(readFileSync(new URL('../src/lib/remote/controller-menu.ts',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.ESNext}}).outputText;
+	const {readControllerMenu}=await import('data:text/javascript,'+encodeURIComponent(source));
+	assert.deepEqual(readControllerMenu({view:'main',actions:[{id:'start',label:'게임 시작',disabled:true}]}),{view:'main',actions:[{id:'start',label:'게임 시작',disabled:true}]});
+	assert.equal(readControllerMenu({view:'main',actions:[{id:'delete',label:'bad'}]}),undefined);
+	assert.equal(readControllerMenu({view:'main',actions:[{id:'back',label:'back'},{id:'back',label:'duplicate'}]}),undefined);
+	assert.equal(readControllerMenu({view:'unknown',actions:[]}),undefined);
 });

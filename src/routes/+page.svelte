@@ -5,6 +5,7 @@
 	import { startTraining, type FlightStatus } from '#lib/flight/training.ts';
 
 	import { sensorContextHint } from '#lib/remote/sensor-context.ts';
+	import type { ControllerMenu, ControllerCommand } from '#lib/remote/controller-menu.ts';
 	import Controller from '#lib/remote/Controller.svelte';
 	import Participant from '#lib/remote/Participant.svelte';
 	import Invite from '#lib/remote/Invite.svelte';
@@ -98,7 +99,7 @@
 			const opened = await openSkyRoom(ember, training.joinPilot, (message) => {
 				room = undefined;
 				roomMessage = message;
-			}, training.onSound, training.setControllerInput, training.localAttitude);
+			}, training.onSound, training.setControllerInput, training.localAttitude, controllerMenu, handleControllerCommand);
 			if (!mounted) { await opened.close().catch(() => {}); return; }
 			room = opened;
 		} catch (failure) {
@@ -109,6 +110,29 @@
 	function openConnection(view: 'online' | 'controller') {
 		menuView = view;
 		if (embedded && !room) void startRoom();
+	}
+
+	function controllerMenu(): ControllerMenu {
+		const inMenu=status?.state==='ready'||status?.state==='returning';
+		if(!inMenu)return {view:'play',actions:status?.state==='crashed'||status?.state==='complete'?[{id:'back',label:'메인 메뉴로'}]:[]};
+		if(menuView==='main')return {view:'main',actions:[
+			{id:'start',label:'게임 시작',disabled:!status?.canStart},
+			{id:'online',label:'온라인 협동',disabled:opening||closing},
+			{id:'controller',label:'휴대폰 컨트롤러 연결',disabled:opening||closing},
+			{id:'controls',label:'조작 정보'}
+		]};
+		return {view:menuView,actions:[{id:'back',label:'메인 메뉴로'},...(room?[{id:'close-room' as const,label:'온라인 방 닫기'}]:[])]};
+	}
+	function handleControllerCommand(action: ControllerCommand) {
+		if(!controllerMenu().actions.some(item=>item.id===action&&!item.disabled))return;
+		if(action==='start')startGame();
+		if(action==='online')openConnection('online');
+		if(action==='controller')openConnection('controller');
+		if(action==='back'){
+			if(status?.state==='crashed'||status?.state==='complete')training?.restart();
+			else menuView='main';
+		}
+		if(action==='close-room')void closeRoom();
 	}
 
 	async function closeRoom() {
