@@ -23,14 +23,14 @@ export function createWaterEffects(scene: Scene) {
 		splash(x: number, z: number, size: number) {
 			if (splashes.length >= 32) remove(0);
 			const ring = new Mesh(ringGeometry, new MeshBasicMaterial({
-				color: 0xd7f7ff, transparent: true, depthWrite: false, opacity: 0.75
+				color: 0xd7f7ff
 			}));
 			ring.position.set(x, 0.08, z);
 			ring.scale.setScalar(size);
 			const geometry = new BufferGeometry();
 			geometry.setAttribute('position', new BufferAttribute(new Float32Array(drops * 3), 3));
 			const spray = new Points(geometry, new PointsMaterial({
-				color: 0xf0fbff, transparent: true, depthWrite: false, size: size * 0.65, opacity: 0.9
+				color: 0xf0fbff, size: size * 0.65
 			}));
 			spray.frustumCulled = false;
 			spray.position.set(x, 0.12, z);
@@ -47,8 +47,8 @@ export function createWaterEffects(scene: Scene) {
 					continue;
 				}
 				splash.ring.scale.setScalar(splash.size * (1 + progress * 4));
-				splash.ring.material.opacity = 0.75 * (1 - progress);
-				splash.spray.material.opacity = 0.9 * (1 - progress);
+				splash.ring.visible = progress < 0.8;
+				splash.spray.material.size = splash.size * 0.65 * (1 - progress);
 				const positions = splash.spray.geometry.getAttribute('position');
 				for (let drop = 0; drop < drops; drop++) {
 					const angle = drop * Math.PI * 2 / drops;

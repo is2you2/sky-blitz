@@ -1,4 +1,6 @@
-import { Color, Float32BufferAttribute, Group, Mesh, MeshStandardMaterial, PlaneGeometry, type Vector3 } from 'three';
+import { Color, Float32BufferAttribute, Group, Mesh, MeshBasicMaterial, PlaneGeometry, Vector3 } from 'three';
+
+import { bakedLight } from './lighting';
 
 export const chunkSize = 384;
 type Island = { x: number; z: number; radius: number; seed: number };
@@ -6,7 +8,7 @@ type Chunk = { mesh: Mesh; island: Island };
 
 export function createTerrain(seed: number) {
 	const group = new Group();
-	const material = new MeshStandardMaterial({ vertexColors: true, flatShading: true });
+	const material = new MeshBasicMaterial({ vertexColors: true });
 	const chunks = new Map<string, Chunk>();
 	const color = new Color();
 	let retainedCells = '';
@@ -37,7 +39,7 @@ export function createTerrain(seed: number) {
 		const island = islandAt(column, row);
 		const size = island.radius * 2;
 		const subdivisions = Math.ceil(size / 10);
-		const geometry = new PlaneGeometry(size, size, subdivisions, subdivisions);
+		let geometry = new PlaneGeometry(size, size, subdivisions, subdivisions);
 		geometry.rotateX(-Math.PI / 2);
 		const positions = geometry.getAttribute('position');
 		const colors = new Float32Array(positions.count * 3);
@@ -51,7 +53,18 @@ export function createTerrain(seed: number) {
 			color.toArray(colors, index * 3);
 		}
 		geometry.setAttribute('color', new Float32BufferAttribute(colors, 3));
+		const indexed = geometry;
+		geometry = geometry.toNonIndexed() as PlaneGeometry;
+		indexed.dispose();
 		geometry.computeVertexNormals();
+		const bakedColors = geometry.getAttribute('color');
+		const normals = geometry.getAttribute('normal');
+		const normal = new Vector3();
+		for (let index = 0; index < bakedColors.count; index++) {
+			normal.fromBufferAttribute(normals, index);
+			color.fromBufferAttribute(bakedColors, index).multiply(bakedLight(normal));
+			bakedColors.setXYZ(index, color.r, color.g, color.b);
+		}
 		const mesh = new Mesh(geometry, material);
 		mesh.position.set(island.x, 0, island.z);
 		group.add(mesh);

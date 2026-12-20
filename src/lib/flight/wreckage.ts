@@ -1,5 +1,7 @@
 import { Box3, Mesh, Vector3, type Group, type Object3D, type Scene } from 'three';
 
+import { cloneFlightModel, restoreFlightParts } from './model-batching';
+
 const gravity = 18;
 const up = new Vector3(0, 1, 0);
 
@@ -9,6 +11,15 @@ export function createWreckage() {
 	const bounds = new Box3();
 	const point = new Vector3();
 	const center = new Vector3();
+	let intact: Group | undefined;
+
+	function prepareParts() {
+		if (!intact) return;
+		const root = intact;
+		intact = undefined;
+		restoreFlightParts(root);
+		capture(root);
+	}
 
 	function detach(scene: Scene, part: Mesh, origin: Vector3, momentum: Vector3, impact: boolean) {
 		parts.delete(part);
@@ -24,6 +35,8 @@ export function createWreckage() {
 	}
 
 	function capture(airframe: Group) {
+		intact = undefined;
+		restoreFlightParts(airframe);
 		parts.clear();
 		const roots = [...airframe.children];
 		airframe.traverse((child) => {
@@ -44,10 +57,12 @@ export function createWreckage() {
 		capture,
 		reset(airframe: Group, model: Object3D) {
 			airframe.clear();
-			airframe.add(model.clone());
-			capture(airframe);
+			parts.clear();
+			airframe.add(cloneFlightModel(model));
+			intact = airframe;
 		},
 		hit(scene: Scene, position: Vector3, origin: Vector3, momentum: Vector3) {
+			prepareParts();
 			// Keep one part visible until impact, including single-mesh replacement models.
 			if (parts.size <= 1) return;
 			let closest: Mesh | undefined;
@@ -67,6 +82,7 @@ export function createWreckage() {
 			if (closest) detach(scene, closest, origin, momentum, false);
 		},
 		impact(scene: Scene, origin: Vector3, momentum: Vector3) {
+			prepareParts();
 			for (const part of parts) detach(scene, part, origin, momentum, true);
 		},
 		step(dt: number, terrainAt: (x: number, z: number) => number, splash?: (x: number, z: number, size: number) => void) {
@@ -109,6 +125,8 @@ export function createWreckage() {
 		clear() {
 			for (const part of debris) part.mesh.removeFromParent();
 			debris.length = 0;
+			parts.clear();
+			intact = undefined;
 		}
 	};
 }

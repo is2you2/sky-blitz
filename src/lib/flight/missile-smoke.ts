@@ -5,7 +5,7 @@ const lifetime = 0.85;
 
 export function createMissileSmoke(scene: Scene) {
 	const geometry = new IcosahedronGeometry(1);
-	const material = new MeshBasicMaterial({ color: 0xe1e9e6, transparent: true, opacity: 0.55, depthWrite: false });
+	const material = new MeshBasicMaterial({ color: 0xe1e9e6 });
 	const mesh = new InstancedMesh(geometry, material, capacity);
 	const puffs: { position: Vector3; age: number }[] = [];
 	const transform = new Object3D();

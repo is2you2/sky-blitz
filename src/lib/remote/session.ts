@@ -1,3 +1,4 @@
+import { displayFps } from '../flight/display';
 import { recordMediaSample } from '../flight/performance';
 import type { FlightControls } from '../flight/input';
 import { connectEmberModule, type ModuleEvent, type RemoteDescriptor } from './ember-sdk';
@@ -166,7 +167,7 @@ async function configureVideo(pc: RTCPeerConnection) {
 		params.degradationPreference = 'maintain-framerate';
 		for (const encoding of params.encodings) {
 			encoding.maxBitrate = 4_000_000;
-			encoding.maxFramerate = 30;
+			encoding.maxFramerate = displayFps;
 			encoding.priority = 'high';
 			encoding.networkPriority = 'high';
 		}

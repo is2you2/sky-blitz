@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { bindFlightInput, type FlightControls } from './input';
 import { flare, gun, missile, slewDirection, torpedo } from './weapons';
-import { fitFlightRaster, rasterWidth, rasterHeight } from './display';
+import { displayFps, fitFlightRaster, rasterWidth, rasterHeight } from './display';
 import { createWreckage } from './wreckage';
 import { createWaterEffects } from './water-effects';
 import { createWaterSurface } from './water-surface';
@@ -11,6 +11,8 @@ import { createMissileSmoke } from './missile-smoke';
 import { createTerrain } from './terrain';
 import { createFighterManeuver } from './fighter-ai';
 import { createFlightAudio } from './flight-audio';
+import { cloneFlightModel, createModelBatcher, detailedFlightModel } from './model-batching';
+import { prepareModelLighting } from './lighting';
 import { createTurret } from './turret';
 import { createFlightProfiler } from './performance';
 
@@ -150,7 +152,11 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	const localOutput = canvas.getContext('2d');
 	if (!localOutput) throw Error('전투 출력 캔버스를 열 수 없습니다.');
 	const renderer = new THREE.WebGLRenderer({ antialias: false });
+	renderer.shadowMap.enabled = false;
+	renderer.shadowMap.autoUpdate = false;
 	const scene = new THREE.Scene();
+	const menuLogo = new Image();
+	menuLogo.src = new URL('../ui/sky-blitz-title.png', new URL(skyUrl, location.href)).href;
 	const profiler = createFlightProfiler();
 	const separateViews = new URLSearchParams(location.search).get('renderMode') !== 'shared';
 	scene.background = new THREE.Color(0xaac9d2);
@@ -163,7 +169,6 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	}, undefined, () => {
 		// Keep the solid-color background if the optional texture is unavailable.
 	});
-	scene.fog = new THREE.FogExp2(0xaac9d2, 0.0011);
 	const local = createPilot(0);
 	const { camera } = local;
 	const pilots = new Set([local]);
@@ -175,6 +180,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	const wingRotation = new THREE.Quaternion();
 	let nextRemoteFrame = 0;
 	const light = new THREE.DirectionalLight(0xffe3c0, 2.2);
+	light.castShadow = false;
 	light.position.set(-90, 150, -80);
 	scene.add(new THREE.HemisphereLight(0xd9efff, 0x475b54, 1.55), light);
 
@@ -193,6 +199,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	const targetGroup = new THREE.Group();
 	scene.add(targetGroup);
 	const templates = new Map<Model, THREE.Object3D>();
+	const modelBatcher = createModelBatcher();
 	let targets: Target[] = [];
 	const enemyWrecks: EnemyWreck[] = [];
 	let battleStarted = false;
@@ -241,7 +248,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		kind: EnemyModel, x: number, y: number, z: number, radius: number, phase = 0, carrier?: Target
 	) {
 		const object = new THREE.Group();
-		object.add(templates.get(kind)!.clone());
+		object.add(cloneFlightModel(templates.get(kind)!));
 		object.position.set(x, y, z);
 		object.rotation.order = 'YXZ';
 		const heading = carrier?.object.rotation.y ?? 0;
@@ -1433,6 +1440,14 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		const sourceHeight = context.canvas.height;
 		context.drawImage(renderer.domElement, 0, renderer.domElement.height - sourceHeight, sourceWidth, sourceHeight, 0, 0, width, height);
 		const inMenu = pilot.craft.state === 'ready' || pilot.craft.state === 'returning';
+		if (inMenu && pilot.slot !== 0 && menuLogo.complete && menuLogo.naturalWidth > 0) {
+			context.save();
+			context.resetTransform();
+			context.imageSmoothingEnabled = false;
+			const scale = Math.max(1, Math.floor(context.canvas.width * 0.4 / menuLogo.naturalWidth));
+			context.drawImage(menuLogo, 6, 6, menuLogo.naturalWidth * scale, menuLogo.naturalHeight * scale);
+			context.restore();
+		}
 		if (!inMenu) {
 			const hud = hudFor(pilot);
 			drawNavigation(context, hud, width, height);
@@ -1475,9 +1490,13 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			pilot.returnFrom.copy(returnFlight.origin);
 		} else if (battleStarted) pilot.craft.state = targets.length ? 'flying' : 'complete';
 		aircraft.add(pilot.craft);
-		const stream = surface.captureStream(30);
+		const stream = surface.captureStream(displayFps);
 		audio.addRemote(slot, pilot.craft.object.position, stream);
 		const viewRenderer = separateViews ? new THREE.WebGLRenderer({ antialias: false }) : undefined;
+		if (viewRenderer) {
+			viewRenderer.shadowMap.enabled = false;
+			viewRenderer.shadowMap.autoUpdate = false;
+		}
 		viewRenderer?.setSize(surface.width, surface.height, false);
 		pilot.output = { canvas: surface, context, stream, renderer: viewRenderer };
 		pilots.add(pilot);
@@ -1552,16 +1571,16 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		for (const pilot of pilots) updateCamera(pilot, dt);
 		const terrainEnd = profiler.enabled ? performance.now() : 0;
 		const multiplayer = pilots.size > 1;
-		const drawFrame = !multiplayer || now >= nextRemoteFrame;
+		const drawFrame = now >= nextRemoteFrame;
 		if (drawFrame) {
+			const interval = 1000 / displayFps;
+			nextRemoteFrame = now - Math.min(now - nextRemoteFrame, interval) % interval + interval;
 			renderer.setViewport(0, 0, canvas.width, canvas.height);
 			renderFlightFrame(local, renderer, localOutput!);
 		}
 		const localEnd = profiler.enabled ? performance.now() : 0;
 		let remoteViews = 0;
 		if (multiplayer && drawFrame) {
-			const interval = 1000 / 30;
-			nextRemoteFrame = now - Math.min(now - nextRemoteFrame, interval) % interval + interval;
 			for (const pilot of pilots) {
 				if (!pilot.output) continue;
 				const { canvas: surface, context, renderer: ownRenderer } = pilot.output;
@@ -1588,6 +1607,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	}
 
 	function disposeModel(model: THREE.Object3D) {
+		const detailed = detailedFlightModel(model);
+		if (detailed) disposeModel(detailed);
 		model.traverse((object) => {
 			if (!(object instanceof THREE.Mesh)) return;
 			object.geometry.dispose();
@@ -1604,7 +1625,10 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	const loader = new GLTFLoader();
 	void Promise.all(models.map(async (kind) => {
 		const { scene: model } = await loader.loadAsync(modelUrl(kind));
-		if (active) templates.set(kind, model);
+		if (active) {
+			prepareModelLighting(model, kind === 'player' || kind === 'fighter');
+			templates.set(kind, modelBatcher.optimize(model, kind === 'player' || kind === 'fighter'));
+		}
 		else disposeModel(model);
 	})).then(() => {
 		if (!active) return;
@@ -1627,6 +1651,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		waterEffects.dispose();
 		missileSmoke.dispose();
 		for (const model of templates.values()) disposeModel(model);
+		modelBatcher.dispose();
 		terrain.dispose();
 		disposeModel(water.mesh);
 		for (const geometry of [shotGeometry, missileGeometry, flareGeometry, torpedoGeometry]) geometry.dispose();

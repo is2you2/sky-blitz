@@ -34,7 +34,7 @@ export function createWaterSurface() {
 
 	const mesh = new THREE.Mesh(
 		new THREE.PlaneGeometry(surfaceSize, surfaceSize),
-		new THREE.MeshStandardMaterial({ map: texture, roughness: 0.88 })
+		new THREE.MeshBasicMaterial({ map: texture })
 	);
 	mesh.rotation.x = -Math.PI / 2;
 	return {
