@@ -11,6 +11,8 @@ export type ModuleEvent = {
 	reason?: string;
 	message?: string;
 	open?: boolean;
+	text?: string;
+	name?: string;
 };
 
 export type RemoteDescriptor = {
@@ -20,10 +22,12 @@ export type RemoteDescriptor = {
 	controls: { id: string; label: string; binding?: string }[];
 	layout?: 'buttons' | 'classic' | 'dual-stick';
 	inputSettings?: boolean;
+	chat?: boolean;
 	display?: { mode: 'fixed' | 'adaptive'; scaling?: 'integer' | 'fit'; pixelated?: boolean };
 };
 
 type EmberModule = {
+	chat: { open(): Promise<unknown>; publish(message: {from: number; text: string; timestamp: string; name?: string}): Promise<unknown> };
 	input: {
 		get(): Promise<{ buttons: string[]; axes: string[]; config: FlightBindings }>;
 		open(): Promise<boolean>;

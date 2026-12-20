@@ -12,6 +12,7 @@ import { createTerrain } from './terrain';
 import { createFighterManeuver } from './fighter-ai';
 import { createFlightAudio } from './flight-audio';
 import { createTurret } from './turret';
+import { createFlightProfiler } from './performance';
 
 const models = ['player', 'fighter', 'carrier', 'cruiser', 'aegis', 'gatling', 'missile'] as const;
 type Model = (typeof models)[number];
@@ -108,12 +109,12 @@ type Pilot = ReturnType<typeof createPilot>;
 
 function createPilot(slot: number, controls?: () => FlightControls) {
 	return {
-		slot, controls, craft: createAircraft(), switchHeld: false, camera: new THREE.PerspectiveCamera(38, 1, 0.3, 550),
+		slot, controls, craft: createAircraft(), watching: undefined as Aircraft | undefined, switchHeld: false, camera: new THREE.PerspectiveCamera(38, 1, 0.3, 550),
 		cameraHeading: 0, returnFrom: new THREE.Vector3(), returnView: undefined as THREE.Vector3 | undefined,
 		handoffAt: undefined as number | undefined, handoffNoticeUntil: 0,
 		nextLowAltitudeTone: 0,
 		hitUntil: 0, hitKind: '',
-		output: undefined as { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D; stream: MediaStream } | undefined
+		output: undefined as { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D; stream: MediaStream; renderer?: THREE.WebGLRenderer } | undefined
 	};
 }
 
@@ -150,6 +151,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	if (!localOutput) throw Error('전투 출력 캔버스를 열 수 없습니다.');
 	const renderer = new THREE.WebGLRenderer({ antialias: false });
 	const scene = new THREE.Scene();
+	const profiler = createFlightProfiler();
+	const separateViews = new URLSearchParams(location.search).get('renderMode') !== 'shared';
 	scene.background = new THREE.Color(0xaac9d2);
 	let active = true;
 	const sky = new THREE.TextureLoader().load(skyUrl, (texture) => {
@@ -170,7 +173,6 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	const audio = createFlightAudio(local.craft.object.position);
 	const wingAim = new THREE.Vector3();
 	const wingRotation = new THREE.Quaternion();
-	let remoteRenderer: THREE.WebGLRenderer | undefined;
 	let nextRemoteFrame = 0;
 	const light = new THREE.DirectionalLight(0xffe3c0, 2.2);
 	light.position.set(-90, 150, -80);
@@ -263,7 +265,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	}
 
 	function viewPosition(pilot: Pilot) {
-		return pilot.returnView ?? pilot.craft.object.position;
+		return pilot.returnView ?? (pilot.watching ?? pilot.craft).object.position;
 	}
 
 	function nearbyAirThreat(origin: THREE.Vector3) {
@@ -279,7 +281,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 
 	function updateCamera(pilot: Pilot, dt: number) {
 		const { camera } = pilot;
-		const { direction, state } = pilot.craft;
+		const { direction, state } = pilot.watching ?? pilot.craft;
 		const origin = viewPosition(pilot);
 		const horizontal = Math.hypot(direction.x, direction.z);
 		const menu = Boolean(pilot.returnView) || state === 'ready' || state === 'returning';
@@ -315,6 +317,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 
 	function resetPilot(pilot: Pilot, model: THREE.Object3D, origin: THREE.Vector3) {
 		pilot.handoffAt = undefined;
+		pilot.watching = undefined;
 		pilot.handoffNoticeUntil = 0;
 		pilot.hitUntil = 0;
 		pilot.nextLowAltitudeTone = 0;
@@ -1083,7 +1086,15 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	function switchAlly(pilot: Pilot) {
 		const available = [...aircraft].filter((craft) =>
 			craft.state === 'flying' && (craft === pilot.craft || reserves.has(craft)));
-		if (!available.length) return;
+		if (!available.length) {
+			const survivors = [...pilots].filter((seat) => seat !== pilot && seat.craft.state === 'flying').map((seat) => seat.craft);
+			const nextView = survivors[(survivors.indexOf(pilot.watching!) + 1) % survivors.length];
+			if (!nextView) return;
+			pilot.camera.position.add(nextView.object.position).sub(viewPosition(pilot));
+			pilot.watching = nextView;
+			audio.setPosition(pilot.slot, nextView.object.position);
+			return;
+		}
 		const next = available[(available.indexOf(pilot.craft) + 1) % available.length];
 		if (next === pilot.craft) return;
 		pilot.camera.position.add(next.object.position).sub(viewPosition(pilot));
@@ -1091,6 +1102,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		else retired.add(pilot.craft);
 		reserves.delete(next);
 		pilot.craft = next;
+		pilot.watching = undefined;
 		pilot.handoffNoticeUntil = hudTime + 1.8;
 		pilot.handoffAt = undefined;
 		pilot.nextLowAltitudeTone = 0;
@@ -1172,7 +1184,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 
 	function navigationFor(pilot: Pilot) {
 		const { camera } = pilot;
-		const craft = pilot.craft;
+		const craft = pilot.watching ?? pilot.craft;
 		const origin = viewPosition(pilot);
 		const contacts: RadarMark[] = [];
 		const edges: EdgeMarker[] = [];
@@ -1281,7 +1293,10 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		if (pilot.craft.state === 'complete') return { message: '표적 전부 격파' };
 		if (pilot.craft.state === 'falling' || pilot.craft.state === 'crashed') {
 			const available = [...reserves].some((craft) => craft.state === 'flying');
-			return { message: available ? '아군 유닛 전환 키를 눌러 계속 플레이' : '기체 추락' };
+			const otherPlayer = [...pilots].some((seat) => seat !== pilot && seat.craft.state === 'flying');
+			return { message: available ? '아군 유닛 전환 키를 눌러 계속 플레이'
+				: pilot.watching ? '아군 플레이어 관전 · 전환 키로 시점 변경'
+				: otherPlayer ? '전환 키를 눌러 아군 플레이어 관전' : '기체 추락' };
 		}
 
 		const incoming = shots.some((shot) => shot.victim === pilot.craft && shot.kind === 'missile' && shot.guided);
@@ -1449,10 +1464,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		if (!context) throw Error('원격 출력 캔버스를 열 수 없습니다.');
 		context.setTransform(0.5, 0, 0, 0.5, 0, 0);
 		context.imageSmoothingEnabled = false;
-		if (!remoteRenderer) {
-			remoteRenderer = new THREE.WebGLRenderer({ antialias: false });
-			remoteRenderer.setSize(rasterWidth, rasterWidth, false);
-		}
+
 		const pilot = createPilot(slot, controls);
 		pilot.camera.aspect = surface.width / surface.height;
 		pilot.camera.updateProjectionMatrix();
@@ -1465,7 +1477,9 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		aircraft.add(pilot.craft);
 		const stream = surface.captureStream(30);
 		audio.addRemote(slot, pilot.craft.object.position, stream);
-		pilot.output = { canvas: surface, context, stream };
+		const viewRenderer = separateViews ? new THREE.WebGLRenderer({ antialias: false }) : undefined;
+		viewRenderer?.setSize(surface.width, surface.height, false);
+		pilot.output = { canvas: surface, context, stream, renderer: viewRenderer };
 		pilots.add(pilot);
 		scene.add(pilot.craft.object);
 		return { stream, resize(width: number, height: number) {
@@ -1473,6 +1487,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			if (surface.width !== raster.width || surface.height !== raster.height) {
 				surface.width = raster.width;
 				surface.height = raster.height;
+				viewRenderer?.setSize(raster.width, raster.height, false);
 				context.setTransform(0.5, 0, 0, 0.5, 0, 0);
 				context.imageSmoothingEnabled = false;
 			}
@@ -1489,6 +1504,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			else if (battleStarted) retired.add(pilot.craft);
 			else removeAircraft(pilot.craft);
 			stream.getTracks().forEach((track) => track.stop());
+			viewRenderer?.dispose();
 		} };
 	}
 
@@ -1497,10 +1513,10 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		const height = canvas.clientHeight;
 		if (width === 0 || height === 0) return;
 		const { width: rasterX, height: rasterY } = fitFlightRaster(width, height);
-		if (canvas.width !== rasterX || canvas.height !== rasterY || renderer.domElement.width !== rasterX || renderer.domElement.height !== rasterY) {
+		if (canvas.width !== rasterX || canvas.height !== rasterY || renderer.domElement.width !== rasterWidth || renderer.domElement.height !== rasterWidth) {
 			canvas.width = rasterX;
 			canvas.height = rasterY;
-			renderer.setSize(rasterX, rasterY, false);
+			renderer.setSize(rasterWidth, rasterWidth, false);
 		}
 		localOutput!.setTransform(0.5, 0, 0, 0.5, 0, 0);
 		localOutput!.imageSmoothingEnabled = false;
@@ -1512,14 +1528,19 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	resize();
 
 	function frame(now: number) {
+		const started = profiler.enabled ? performance.now() : 0;
+		const frameInterval = lastFrame ? now - lastFrame : 0;
+		let simulationSteps = 0;
 		const dt = lastFrame ? Math.min((now - lastFrame) / 1000, 0.1) : tick;
 		lastFrame = now;
 		accumulator += dt;
 		const controls = input.read();
 		while (accumulator >= tick) {
 			step(tick, controls);
+			simulationSteps++;
 			accumulator -= tick;
 		}
+		const simulationEnd = profiler.enabled ? performance.now() : 0;
 		terrain.sync(
 			Array.from(pilots, viewPosition),
 			[
@@ -1529,17 +1550,35 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			]
 		);
 		for (const pilot of pilots) updateCamera(pilot, dt);
-		renderFlightFrame(local, renderer, localOutput!);
-		if (remoteRenderer && now >= nextRemoteFrame) {
-			// Preserve the 30 Hz cadence when animation frames arrive slightly late.
+		const terrainEnd = profiler.enabled ? performance.now() : 0;
+		const multiplayer = pilots.size > 1;
+		const drawFrame = !multiplayer || now >= nextRemoteFrame;
+		if (drawFrame) {
+			renderer.setViewport(0, 0, canvas.width, canvas.height);
+			renderFlightFrame(local, renderer, localOutput!);
+		}
+		const localEnd = profiler.enabled ? performance.now() : 0;
+		let remoteViews = 0;
+		if (multiplayer && drawFrame) {
 			const interval = 1000 / 30;
 			nextRemoteFrame = now - Math.min(now - nextRemoteFrame, interval) % interval + interval;
 			for (const pilot of pilots) {
 				if (!pilot.output) continue;
-				const { canvas: surface, context } = pilot.output;
-				remoteRenderer.setViewport(0, 0, surface.width, surface.height);
-				renderFlightFrame(pilot, remoteRenderer, context);
+				const { canvas: surface, context, renderer: ownRenderer } = pilot.output;
+				const outputRenderer = ownRenderer ?? renderer;
+				outputRenderer.setViewport(0, 0, surface.width, surface.height);
+				renderFlightFrame(pilot, outputRenderer, context);
+				remoteViews++;
 			}
+		}
+		if (profiler.enabled) {
+			const finished = performance.now();
+			profiler.frame({
+				frameInterval, simulationSteps, simulationMs: simulationEnd - started,
+				terrainCameraMs: terrainEnd - simulationEnd, localRenderMs: localEnd - terrainEnd,
+				remoteRenderMs: finished - localEnd, frameWorkMs: finished - started,
+				remoteViews, players: pilots.size, enemies: targets.length, shots: shots.length
+			});
 		}
 		if (now - lastReport >= 100) {
 			report({ state: local.craft.state, canStart: !returnFlight && !battleStarted && !targets.length, text: textFor(local) });
@@ -1579,6 +1618,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 
 	return { startEncounter, restart, joinPilot, configureInput: input.configure, suspendInput: input.suspend, dispose() {
 		active = false;
+		profiler.dispose();
 		cancelAnimationFrame(frameId);
 		observer.disconnect();
 		input.dispose();
@@ -1598,8 +1638,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		for (const pilot of pilots) {
 			pilot.craft.wreckage.clear();
 			pilot.output?.stream.getTracks().forEach((track) => track.stop());
+			pilot.output?.renderer?.dispose();
 		}
-		remoteRenderer?.dispose();
 		renderer.dispose();
 	} };
 }

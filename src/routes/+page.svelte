@@ -149,6 +149,7 @@
 						<div class="invites">
 							<small>Ember 서버 {room.serverOrigin}</small>
 							<Invite title="플레이어 초대" url={room.inviteUrl} />
+							<button class="pixel-button" onclick={() => { void room?.openChat().catch(() => { roomMessage = '채팅을 열 수 없습니다.'; }); }}>채팅</button>
 							<button class="pixel-button" onclick={closeRoom}>온라인 방 닫기</button>
 						</div>
 					{:else if embedded}

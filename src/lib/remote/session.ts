@@ -1,3 +1,4 @@
+import { recordMediaSample } from '../flight/performance';
 import type { FlightControls } from '../flight/input';
 import { connectEmberModule, type ModuleEvent, type RemoteDescriptor } from './ember-sdk';
 
@@ -6,7 +7,7 @@ export const neutral: FlightControls = {
 };
 
 const descriptor: RemoteDescriptor = {
-	version: 1, id: 'sky-blitz', title: 'Sky Blitz', layout: 'dual-stick', inputSettings: true,
+	version: 1, id: 'sky-blitz', title: 'Sky Blitz', layout: 'dual-stick', inputSettings: true, chat: true,
 	display: { mode: 'adaptive', scaling: 'fit', pixelated: true },
 	controls: [
 		{ id: 'up', label: '기수 내리기' }, { id: 'down', label: '기수 올리기' },
@@ -209,6 +210,43 @@ export async function openSkyRoom(
 	let generation = 0;
 	let closed = false;
 	const send = (id: string, data: unknown) => ember.send(id, data);
+	const chatTimes = new Map<number, number[]>();
+	async function publishChat(slot: number, text: unknown, name?: unknown) {
+		if (typeof text !== 'string' || !text.trim() || text.length > 1000) return;
+		const now = Date.now();
+		const recent = (chatTimes.get(slot) ?? []).filter((at) => now - at < 10000);
+		if (recent.length >= 5) return;
+		recent.push(now);
+		chatTimes.set(slot, recent);
+		const record = { from: slot, text: text.trim(), timestamp: new Date(now).toISOString(),
+			...(typeof name === 'string' && name.trim() ? { name: name.trim().slice(0, 80) } : {}) };
+		await ember.chat.publish(record);
+		if (!closed) send('*', { type: 'chat', ...record });
+	}
+	let sampling = false;
+	const statsTimer = new URLSearchParams(location.search).has('profile') ? setInterval(async () => {
+		if (sampling || closed) return;
+		sampling = true;
+		try {
+			await Promise.all([...peers.values()].map(async (peer) => {
+				try {
+					const stats = await peer.pc.getStats();
+					stats.forEach((row) => {
+						if (row.type === 'outbound-rtp' && row.kind === 'video') recordMediaSample({
+							at: performance.now(), slot: peer.slot, framesEncoded: row.framesEncoded ?? 0,
+							totalEncodeTime: row.totalEncodeTime ?? 0, framesSent: row.framesSent ?? 0,
+							bytesSent: row.bytesSent ?? 0, fps: row.framesPerSecond ?? 0,
+							width: row.frameWidth ?? 0, height: row.frameHeight ?? 0,
+							totalPacketSendDelaySeconds: row.totalPacketSendDelay ?? 0
+						});
+						if (row.type === 'candidate-pair' && row.state === 'succeeded' && row.nominated) recordMediaSample({
+							at: performance.now(), slot: peer.slot, rttMs: (row.currentRoundTripTime ?? 0) * 1000
+						});
+					});
+				} catch { /* A peer can close while a sample is pending. */ }
+			}));
+		} finally { sampling = false; }
+	}, 1000) : undefined;
 
 	function drop(id: string) {
 		const peer = peers.get(id);
@@ -217,6 +255,7 @@ export async function openSkyRoom(
 		handlers.delete(id);
 		clearTimeout(peer.timer);
 		peer.input.clear();
+		chatTimes.delete(peer.slot);
 		peer.pc.close();
 		peer.output?.close();
 	}
@@ -282,6 +321,7 @@ export async function openSkyRoom(
 
 	function receive(event: ModuleEvent) {
 		if (closed) return;
+		if (event.type === 'chat-send') void publishChat(0, event.text, event.name).catch(() => {});
 		if (event.type === 'configuration' && event.rtcConfiguration) {
 			config = event.rtcConfiguration;
 			for (const peer of peers.values()) {
@@ -300,6 +340,7 @@ export async function openSkyRoom(
 		});
 		const peer = peers.get(id);
 		if (!peer) return;
+		if (data.type === 'chat') void publishChat(peer.slot, data.text, data.name).catch(() => {});
 		if (data.type === 'remote-control') {
 			const control = parse(data.control);
 			if (control?.type === 'viewer-ready') peer.viewerReady = true;
@@ -308,7 +349,7 @@ export async function openSkyRoom(
 		if (data.type === 'signal' && data.generation === peer.generation) {
 			const signal = parse(data.signal);
 			if (signal) void handlers.get(id)?.(signal).then(async () => {
-				if (signal.type === 'answer') await configureVideo(peer.pc);
+				if (signal.type === 'answer') await configureVideo(peer.pc).catch((error) => console.warn('영상 송신 설정 적용 실패', error));
 				await restartIce(peer);
 			}).catch(() => drop(id));
 		}
@@ -321,6 +362,7 @@ export async function openSkyRoom(
 	function release() {
 		if (closed) return;
 		closed = true;
+		clearInterval(statsTimer);
 		for (const id of peers.keys()) drop(id);
 		unsubscribe();
 	}
@@ -331,5 +373,5 @@ export async function openSkyRoom(
 		await ember.request('close');
 	}
 
-	return { inviteUrl: mobileUrl, serverOrigin: endpoint.origin, close };
+	return { inviteUrl: mobileUrl, serverOrigin: endpoint.origin, openChat: () => ember.chat.open(), close };
 }

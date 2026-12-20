@@ -27,8 +27,8 @@ function connectedGamepads(index: number, allowNonstandard: boolean) {
 export function bindFlightInput(restart: () => void) {
 	const keys = new Set<string>();
 	const bindings = new Set([
-		'KeyW', 'KeyS', 'ArrowUp', 'ArrowDown', 'KeyA', 'KeyD', 'ShiftLeft', 'ControlLeft',
-		'KeyR', 'KeyF', 'KeyG', 'KeyC', 'KeyV'
+		'KeyW', 'KeyS', 'ArrowUp', 'ArrowDown', 'KeyA', 'KeyD', 'ArrowLeft', 'ArrowRight',
+		'KeyR', 'KeyZ', 'KeyX', 'KeyC', 'KeyV'
 	]);
 	let restartPressed = false;
 	let configuration: FlightBindings | undefined;
@@ -91,11 +91,11 @@ export function bindFlightInput(restart: () => void) {
 
 			return {
 				pitch: (Number(pitchUp) - Number(pitchDown)) || -mappedAxis('leftY', 1),
-				yaw: (Number(digital('left', 'KeyA')) - Number(digital('right', 'KeyD'))) || -mappedAxis('leftX', 0),
+				yaw: (Number(digital('left', 'ArrowLeft')) - Number(digital('right', 'ArrowRight'))) || -mappedAxis('leftX', 0),
 				roll: 0,
-				throttle: (Number(key('r1', 'ShiftLeft')) - Number(key('l1', 'ControlLeft'))) || mappedButton('r1', 5) - mappedButton('l1', 4),
-				missile: key('l2', 'KeyF') || mappedButton('l2', 6) > 0.5,
-				torpedo: key('r2', 'KeyG') || mappedButton('r2', 7) > 0.5,
+				throttle: (Number(key('r1', 'KeyD')) - Number(key('l1', 'KeyA'))) || mappedButton('r1', 5) - mappedButton('l1', 4),
+				missile: key('l2', 'KeyZ') || mappedButton('l2', 6) > 0.5,
+				torpedo: key('r2', 'KeyX') || mappedButton('r2', 7) > 0.5,
 				switchUnit: key('a', 'KeyV') || mappedButton('a', 0) > 0.5,
 				flare: key('b', 'KeyC') || mappedButton('b', 1) > 0.5,
 				gamepad: pads.length > 0
