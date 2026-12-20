@@ -1,0 +1,200 @@
+<script lang="ts">
+	import { onMount } from 'svelte';
+	import { Quaternion } from 'three';
+	import { relativeAttitude, sensorAttitude } from '../flight/attitude';
+	import { sensorAvailability } from './sensor-context';
+	import { bindFlightInput } from '../flight/input';
+	import { connectEmberModule, type ModuleEvent, type SensorStatus } from './ember-sdk';
+	import { joinStateRoom, neutral } from './session';
+	import { mergeControls } from './controls';
+	import { controllerLayout } from './controller-layout';
+	let viewport:HTMLElement;
+	let viewportSize=$state({width:1,height:1});
+	const layout=$derived(controllerLayout(viewportSize.width,viewportSize.height));
+	let settingsOpen=$state(false);
+	let buttonsOnly=$state(false);
+	let fullscreen:()=>void=()=>{};
+	let connected=$state(false), message=$state('PC 컨트롤러에 연결하는 중');
+	let blocked=$state(false);
+	let held=$state(new Map<number,string>());
+	let unavailable=$state('');
+	let sensorMessage=$state('휴대폰을 가로로 잡고 센서를 시작하세요.');
+	let sensorReady=$state(false),sensorEnabled=$state(false),hasSample=$state(false);
+	const panelOpen=$derived(settingsOpen||!connected||(!sensorReady&&!buttonsOnly));
+	let startSensors:()=>Promise<void>=async()=>{};
+	let recenter:()=>void=()=>{};
+	let stopSensors:()=>void=()=>{};
+	const leftActions=[['missile','미사일'],['torpedo','어뢰'],['brake','감속']];
+	const rightActions=[['flare','플레어'],['accelerate','가속'],['switchUnit','기체 전환']];
+	function reset(){held=new Map();}
+	function button(event:PointerEvent,action:string){
+		if(event.type==='pointerdown'){
+			(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+			held=new Map(held).set(event.pointerId,action);
+		}else{const next=new Map(held);next.delete(event.pointerId);held=next;}
+	}
+	onMount(()=>{
+		let stopped=false;
+		let pose:Quaternion|undefined,neutralPose:Quaternion|undefined,lastSample=0,calibration=0;
+		let firstSample=false;
+		let bridge:Awaited<ReturnType<typeof connectEmberModule>>|undefined;
+		let statusUpdates=0,lastParentTimestamp=-Infinity,parentAngle=0;
+		let hasParentAngle=false;
+		const raw=[0,0,0];
+		unavailable=sensorAvailability()??'';
+		const orientation=()=>parentAngle+layout.rotation;
+		recenter=()=>{
+			if(!pose || performance.now()-lastSample>500){sensorMessage='센서 측정값을 기다리는 중입니다.';return;}
+			neutralPose=pose.clone();calibration++;sensorReady=true;settingsOpen=false;reset();
+			sensorMessage='현재 자세를 중립으로 설정했습니다.';
+		};
+		function applyStatus(status:SensorStatus) {
+			if(stopped)return;
+			if(status==='granted'){sensorEnabled=true;sensorMessage='센서 측정값을 기다리는 중입니다.';return;}
+			sensorEnabled=false;sensorReady=false;hasSample=false;pose=undefined;neutralPose=undefined;reset();
+			const text={prompt:'Ember의 기울임 조종 허용 버튼을 눌러 주세요.',denied:'센서 권한이 거부되었습니다. 센서를 다시 시작해 Ember에서 허용해 주세요.',unsupported:'자세 센서를 사용할 수 없거나 측정값이 없습니다. 기기와 보안 환경을 확인해 주세요.',stopped:'자세 조종이 중지되었습니다. 센서를 다시 시작하세요.'};
+			sensorMessage=text[status];
+		}
+		const sample=(event:ModuleEvent)=>{
+			if(!sensorEnabled||document.hidden)return;
+			if(typeof event.timestamp!=='number'||!Number.isFinite(event.timestamp)||event.timestamp<=lastParentTimestamp)return;
+			const values=[event.alpha,event.beta,event.gamma];
+			if(!values.some(value=>typeof value==='number'&&Number.isFinite(value)))return;
+			lastParentTimestamp=event.timestamp;
+			if(typeof event.screenAngle==='number'&&Number.isFinite(event.screenAngle)) {
+				if(hasParentAngle&&event.screenAngle!==parentAngle)screenChanged();
+				parentAngle=event.screenAngle;hasParentAngle=true;
+			}
+			values.forEach((value,index)=>{if(typeof value==='number'&&Number.isFinite(value))raw[index]=value;});
+			pose=sensorAttitude(raw[0],raw[1],raw[2],orientation());
+			// The parent timestamp is only used for ordering, never compared to this frame's clock.
+			lastSample=performance.now();hasSample=true;
+			if(new URLSearchParams(location.search).has('profile'))console.debug('[Sky Blitz gyro]',{alpha:raw[0],beta:raw[1],gamma:raw[2],screen:orientation(),at:event.timestamp});
+			if(firstSample){firstSample=false;recenter();}
+		};
+		stopSensors=()=>{
+			sensorEnabled=false;sensorReady=false;hasSample=false;firstSample=false;pose=undefined;neutralPose=undefined;reset();
+			sensorMessage='자세 조종이 중지되었습니다. 센서를 다시 시작하세요.';
+			void bridge?.sensors.stop().catch(()=>{});
+		};
+		startSensors=async()=>{
+			const reason=sensorAvailability();
+			if(reason){unavailable=reason;return;}
+			if(!bridge)return;
+			buttonsOnly=false;unavailable='';sensorEnabled=false;sensorReady=false;firstSample=true;pose=undefined;neutralPose=undefined;hasSample=false;hasParentAngle=false;
+			raw.fill(0);reset();
+			try{
+				const previous=statusUpdates;
+				const response=await bridge.sensors.start({orientation:true});
+				if(!stopped&&previous===statusUpdates)applyStatus(response.status);
+			}catch(error){if(!stopped){sensorMessage=error instanceof Error?error.message:String(error);sensorEnabled=false;sensorReady=false;}}
+		};
+		const screenChanged=()=>{neutralPose=undefined;pose=undefined;hasSample=false;sensorReady=false;firstSample=false;sensorMessage='화면 방향이 변경되었습니다. 중립 자세를 다시 설정하세요.';reset();};
+		const resize=()=>{
+			const bounds=viewport.getBoundingClientRect();
+			const previous=layout.rotation;
+			viewportSize={width:bounds.width,height:bounds.height};
+			if(sensorEnabled && previous!==(bounds.height>bounds.width?90:0))screenChanged();
+			reset();
+		};
+		const observer=new ResizeObserver(resize);observer.observe(viewport);resize();
+		const stale=setInterval(()=>{if(sensorReady&&performance.now()-lastSample>500){stopSensors();sensorMessage='센서 입력이 중단되었습니다. 센서를 다시 시작하세요.';}},250);
+		let connection:Awaited<ReturnType<typeof joinStateRoom>>|undefined;
+		let detach:(()=>void)|undefined;
+		const overlays=new Set<string>();
+		const keyboard=bindFlightInput(()=>{void bridge?.input.open().catch(()=>{});});
+		keyboard.suspend(true);
+		void(async()=>{
+			if(parent===window)throw Error('PC에서 표시한 Ember 컨트롤러 QR로 접속해 주세요.');
+			const token=new URLSearchParams(location.search).get('pair');
+			if(!token||!/^\w{32}$/.test(token))throw Error('컨트롤러 연결 링크를 확인해 주세요.');
+			const api=await connectEmberModule();
+			if(stopped){api.dispose();return;}
+			bridge=api;
+			fullscreen=()=>{void api.request('view:enter-fullscreen').catch(()=>{});};
+			detach=api.onEvent(event=>{
+				if(event.type==='sensor-status'&&event.status){statusUpdates++;applyStatus(event.status);}
+				if(event.type==='sensor-orientation')sample(event);
+				if(event.type==='input-configuration'&&event.config)keyboard.configure(event.config);
+				if(event.type==='input-settings'||event.type==='chat-focus'){
+					if(event.open)overlays.add(event.type);else overlays.delete(event.type);
+					blocked=overlays.size>0;reset();keyboard.suspend(blocked);
+				}
+			});
+			const joined=await joinStateRoom(api,{
+				controllerToken:token,
+				read:()=>{
+					if(!connected||blocked||panelOpen||document.hidden)return neutral;
+					const down=(action:string)=>[...held.values()].includes(action);
+					return mergeControls(keyboard.read(),{...neutral,attitude:sensorReady&&pose&&neutralPose&&performance.now()-lastSample<250?relativeAttitude(neutralPose,pose):undefined,calibration,
+						throttle:Number(down('accelerate'))-Number(down('brake')),missile:down('missile'),
+						torpedo:down('torpedo'),flare:down('flare'),switchUnit:down('switchUnit')});
+				},
+				world:()=>{},sound:()=>{},
+				status:(text,ready)=>{message=text;connected=ready;if(!ready)reset();},
+				chat:record=>{void api.chat.publish(record).catch(()=>{});}
+			});
+			if(stopped){joined.close();return;}
+			connection=joined;
+			const {config}=await api.input.get();
+			if(stopped)return;
+			keyboard.configure(config);keyboard.suspend(overlays.size>0);
+			await startSensors();
+		})().catch(error=>{if(!stopped){message=String(error);connected=false;connection?.close();}});
+		const hidden=()=>{if(document.hidden)stopSensors();};
+		window.addEventListener('blur',reset);document.addEventListener('visibilitychange',hidden);
+		return()=>{stopped=true;observer.disconnect();clearInterval(stale);window.removeEventListener('blur',reset);document.removeEventListener('visibilitychange',hidden);reset();keyboard.dispose();detach?.();void bridge?.sensors.stop().catch(()=>{});connection?.close();bridge?.dispose();};
+	});
+</script>
+<main bind:this={viewport} class="viewport" oncontextmenu={event=>event.preventDefault()}>
+	<div class="surface" style:width={`${layout.width}px`} style:height={`${layout.height}px`} style:transform={`translate(-50%,-50%) rotate(${layout.rotation}deg)`}>
+		<div class="pad" class:disabled={blocked} inert={blocked||panelOpen}>
+			{#each [leftActions,rightActions] as actions,index}
+				<div class="hand" class:left={index===0} class:right={index===1} role="group" aria-label={index===0?'왼손 조작':'오른손 조작'}>
+					{#each actions as [id,label],row}
+						<button class="action" class:primary={row===0} class:pressed={[...held.values()].includes(id)} class:missile={id==='missile'} class:flare={id==='flare'}
+							onpointerdown={event=>button(event,id)} onpointerup={event=>button(event,id)} onpointercancel={event=>button(event,id)} onlostpointercapture={event=>button(event,id)}>{label}</button>
+					{/each}
+				</div>
+			{/each}
+			<div class="rail">
+				<span class="nose" aria-label="기수 방향">▲</span>
+				<button class="utility" aria-label="컨트롤러 설정" onclick={()=>{reset();settingsOpen=true;}}>⚙</button>
+				<button class="utility" aria-label="전체 화면" onclick={()=>fullscreen()}>⛶</button>
+				<span class="ready-light" aria-label="자세 조종 중"></span>
+			</div>
+		</div>
+		{#if panelOpen}
+			<div class="setup" role="dialog" tabindex="-1" aria-modal="true" aria-label="컨트롤러 설정">
+				<div class="setup-panel pixel-panel">
+					<h1>{connected?'자세 조종':'컨트롤러 연결'}</h1>
+					{#if !connected}
+						<p role="status">{message}</p>
+						<button class="pixel-button" onclick={()=>location.reload()}>다시 연결</button>
+					{:else if unavailable}<p role="alert">{unavailable}</p>
+					{:else}
+						<p role="status">{sensorMessage}</p>
+						<button class="pixel-button" onclick={()=>{void startSensors();}}>센서 시작</button>
+						<button class="pixel-button" disabled={!sensorEnabled||!hasSample} onclick={()=>recenter()}>중립 자세 재설정</button>
+						{#if sensorEnabled}<button class="pixel-button" onclick={()=>stopSensors()}>센서 중지</button>{/if}
+						{#if sensorReady||buttonsOnly}<button class="pixel-button" onclick={()=>{reset();settingsOpen=false;}}>닫기</button>{/if}
+					{/if}
+					{#if connected}<button class="pixel-button" onclick={()=>{buttonsOnly=true;settingsOpen=false;stopSensors();}}>버튼만 사용</button>{/if}
+				</div>
+			</div>
+		{/if}
+	</div>
+</main>
+<style>
+	.viewport{position:fixed;inset:0;overflow:hidden;background:var(--ui-ink);color:var(--ui-text);user-select:none;touch-action:none;overscroll-behavior:none;-webkit-touch-callout:none}
+	.surface{position:absolute;top:50%;left:50%;transform-origin:center;overflow:hidden}
+	.pad{position:absolute;inset:0;display:grid;grid-template-columns:minmax(0,1fr) clamp(40px,7%,64px) minmax(0,1fr);padding:8px;gap:8px;box-sizing:border-box}.disabled{opacity:.4}
+	.hand{display:grid;grid-template-rows:2fr 1fr 1fr;gap:8px;min-width:0;min-height:0}.left{grid-column:1}.right{grid-column:3}
+	.action{width:100%;height:100%;min-height:0;border:4px solid var(--ui-line);background:#193946;color:var(--ui-text);font:inherit;font-size:clamp(20px,5dvh,36px);font-weight:bold;touch-action:none;-webkit-tap-highlight-color:transparent;cursor:pointer}
+	.action.primary{font-size:clamp(28px,7dvh,48px)}.action.missile{border-color:var(--ui-gold);background:#564a2a;color:#ffe9a3}.action.flare{border-color:var(--ui-teal);background:#1c514f;color:#b5fff1}
+	.action.pressed{background:var(--ui-gold);color:var(--ui-ink);border-color:#fff4d8;box-shadow:inset 0 0 0 6px var(--ui-ink)}
+	.rail{grid-column:2;grid-row:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px}.utility{width:100%;min-height:48px;background:var(--ui-panel);color:var(--ui-text);border:2px solid var(--ui-line);font:inherit;font-size:24px;touch-action:none;cursor:pointer}
+	.nose{position:absolute;top:12px;color:var(--ui-teal);font-size:22px}.ready-light{position:absolute;bottom:16px;width:10px;height:10px;background:var(--ui-teal)}
+	.setup{position:absolute;inset:0;background:#10232ce8;display:grid;place-items:center;padding:12px;box-sizing:border-box;overflow:auto}
+	.setup-panel{padding:16px;display:grid;gap:12px;width:min(440px,85%);max-height:100%;overflow:auto;box-sizing:border-box}.setup h1{margin:0;font-size:18px;color:var(--ui-gold)}.setup p{margin:0;font-size:13px;overflow-wrap:anywhere}
+</style>

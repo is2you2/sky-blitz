@@ -1,3 +1,5 @@
+import { followAttitude } from './attitude';
+import { mergeControls } from '../remote/controls';
 import { damageBarDuration, recordDamage, trailingHealth, type DamageBar } from './damage-bar';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
@@ -136,17 +138,18 @@ const carrierFighterLimit = 3;
 
 function moveAircraft(pilot: Pick<Aircraft, 'speed' | 'object' | 'airframe' | 'direction'>, dt: number, controls: FlightControls) {
 	const turn = new THREE.Quaternion();
-		pilot.speed = THREE.MathUtils.clamp(pilot.speed + controls.throttle * 36 * dt, 32, 120);
-		const yaw = THREE.MathUtils.clamp(
-			(controls.yaw + controls.roll) * quickTurnRate, -quickTurnRate, quickTurnRate
-		);
+	pilot.speed = THREE.MathUtils.clamp(pilot.speed + controls.throttle * 36 * dt, 32, 120);
+	if (controls.attitude) {
+		followAttitude(pilot.object.quaternion, controls.attitude, dt);
+		pilot.airframe.rotation.z = THREE.MathUtils.damp(pilot.airframe.rotation.z, 0, 9, dt);
+	} else {
+		const yaw = THREE.MathUtils.clamp((controls.yaw + controls.roll) * quickTurnRate, -quickTurnRate, quickTurnRate);
 		pilot.object.quaternion.premultiply(turn.setFromAxisAngle(worldUp, yaw * dt));
 		pilot.object.quaternion.multiply(turn.setFromAxisAngle(localRight, -controls.pitch * pitchRate * dt)).normalize();
-		pilot.airframe.rotation.z = THREE.MathUtils.damp(
-			pilot.airframe.rotation.z, maxBank * yaw / quickTurnRate, 9, dt
-		);
-		pilot.direction.copy(forward).applyQuaternion(pilot.object.quaternion);
-		pilot.object.position.addScaledVector(pilot.direction, pilot.speed * dt);
+		pilot.airframe.rotation.z = THREE.MathUtils.damp(pilot.airframe.rotation.z, maxBank * yaw / quickTurnRate, 9, dt);
+	}
+	pilot.direction.copy(forward).applyQuaternion(pilot.object.quaternion);
+	pilot.object.position.addScaledVector(pilot.direction, pilot.speed * dt);
 }
 
 const lowAltitudeThreshold = 50;
@@ -499,6 +502,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		input.reset();
 	}
 
+	let externalControls: (() => FlightControls) | undefined;
 	let remoteMenu: (() => void) | undefined;
 	const input = bindFlightInput(remote ? () => remoteMenu?.() : restart);
 
@@ -1792,6 +1796,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		let closed = false;
 		return {
 			snapshot: () => snapshotFor(pilot),
+			attitude: () => ({id:pilot.craft.object.id,q:pilot.craft.object.quaternion.toArray() as import('./attitude').Attitude}),
 			resize(width: number, height: number) {
 				pilot.camera.aspect = width / height;
 				pilot.camera.updateProjectionMatrix();
@@ -1833,7 +1838,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		const dt = lastFrame ? Math.min((now - lastFrame) / 1000, 0.1) : tick;
 		lastFrame = now;
 		accumulator += dt;
-		const controls = input.read();
+		const controls = externalControls ? mergeControls(input.read(),externalControls()) : input.read();
 		if (remote) {
 			accumulator = 0;
 			stepReplica(dt);
@@ -1914,6 +1919,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 
 	return { startEncounter, restart, joinPilot, receiveWorld, playRemoteSound,
 		remoteTargetId: () => localTargetId,
+		localAttitude: () => ({id:local.craft.object.id,q:local.craft.object.quaternion.toArray() as import('./attitude').Attitude}),
+		setControllerInput(read: () => FlightControls) { externalControls=read; },
 		setRemoteMenu(open: () => void) { remoteMenu = open; },
 		setPredictionControls(read: () => FlightControls) { predictionControls = read; },
 		readControls: input.read, unlockAudio: audio.unlock,

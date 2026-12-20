@@ -4,13 +4,16 @@
 	import ControlGuide from '#lib/flight/ControlGuide.svelte';
 	import { startTraining, type FlightStatus } from '#lib/flight/training.ts';
 
+	import { sensorContextHint } from '#lib/remote/sensor-context.ts';
+	import Controller from '#lib/remote/Controller.svelte';
 	import Participant from '#lib/remote/Participant.svelte';
 	import Invite from '#lib/remote/Invite.svelte';
 	import { openSkyRoom, prepareEmberModule } from '#lib/remote/session.ts';
 
 	let canvas = $state<HTMLCanvasElement>();
-	let mode = $state<'loading' | 'host' | 'participant'>('loading');
+	let mode = $state<'loading' | 'host' | 'participant' | 'controller'>('loading');
 	let embedded = $state(false);
+	let secureContext = $state(false);
 	let room = $state<Awaited<ReturnType<typeof openSkyRoom>>>();
 	let opening = $state(false);
 	let roomMessage = $state('');
@@ -21,7 +24,7 @@
 	let emberInputReady = false;
 	let controlsOpening = $state(false);
 	let controlsMessage = $state('');
-	let menuView = $state<'main' | 'controls' | 'online'>('main');
+	let menuView = $state<'main' | 'controls' | 'online' | 'controller'>('main');
 	let status = $state<FlightStatus>();
 	let error = $state('');
 	let training: ReturnType<typeof startTraining> | undefined;
@@ -86,7 +89,7 @@
 	}
 
 	async function startRoom() {
-		if (!training || opening || closing) return;
+		if (!training || room || opening || closing) return;
 		opening = true;
 		roomMessage = '';
 		try {
@@ -95,7 +98,7 @@
 			const opened = await openSkyRoom(ember, training.joinPilot, (message) => {
 				room = undefined;
 				roomMessage = message;
-			}, training.onSound);
+			}, training.onSound, training.setControllerInput, training.localAttitude);
 			if (!mounted) { await opened.close().catch(() => {}); return; }
 			room = opened;
 		} catch (failure) {
@@ -103,9 +106,15 @@
 		} finally { opening = false; }
 	}
 
+	function openConnection(view: 'online' | 'controller') {
+		menuView = view;
+		if (embedded && !room) void startRoom();
+	}
+
 	async function closeRoom() {
 		const current = room;
 		room = undefined;
+		menuView = 'main';
 		if (!current) return;
 		closing = true;
 		try { await current.close(); }
@@ -115,7 +124,9 @@
 
 	onMount(() => {
 		mounted = true;
-		mode = new URLSearchParams(location.search).get('play') === 'participant' ? 'participant' : 'host';
+		secureContext = window.isSecureContext;
+		const play = new URLSearchParams(location.search).get('play');
+		mode = play === 'controller' ? 'controller' : play === 'participant' ? 'participant' : 'host';
 		embedded = window.parent !== window;
 		if (mode === 'host') void tick().then(() => {
 			if (!mounted) return;
@@ -136,7 +147,9 @@
 	<meta name="description" content="키보드 또는 게임패드로 조종하는 Sky Blitz 비행 훈련" />
 </svelte:head>
 
-{#if mode === 'participant'}
+{#if mode === 'controller'}
+	<Controller />
+{:else if mode === 'participant'}
 	<Participant />
 {:else if mode === 'host'}
 <main>
@@ -145,18 +158,24 @@
 		<div class="main-menu">
 			{#if menuView === 'controls'}
 				<ControlGuide back={() => { menuView = 'main'; }} />
-			{:else if menuView === 'online'}
+			{:else if menuView === 'online' || menuView === 'controller'}
 				<section class="online pixel-panel" aria-labelledby="online-title">
-					<h2 class="pixel-heading" id="online-title">온라인 협동</h2>
+					<h2 class="pixel-heading" id="online-title">{menuView === 'online' ? '온라인 협동' : '휴대폰 컨트롤러 연결'}</h2>
 					{#if room}
 						<div class="invites">
 							<small>Ember 서버 {room.serverOrigin}</small>
-							<Invite title="플레이어 초대" url={room.inviteUrl} />
+							{#if menuView === 'online'}
+								<Invite title="플레이어 초대" url={room.inviteUrl} />
+							{:else}
+								<p class="sensor-hint">{sensorContextHint}</p>
+								<Invite title="이 PC의 휴대폰 컨트롤러" url={room.controllerUrl} />
+							{/if}
 							<button class="pixel-button" onclick={() => { void room?.openChat().catch(() => { roomMessage = '채팅을 열 수 없습니다.'; }); }}>채팅</button>
 							<button class="pixel-button" onclick={closeRoom}>온라인 방 닫기</button>
 						</div>
 					{:else if embedded}
-						<button class="pixel-button pixel-button--primary" disabled={opening || closing} onclick={startRoom}>{opening ? '연결 중' : 'Ember 방 열기'}</button>
+						{#if opening || closing}<p role="status">{opening ? '연결 중' : '방 닫는 중'}</p>
+						{:else}<button class="pixel-button pixel-button--primary" onclick={startRoom}>다시 연결</button>{/if}
 					{:else}
 						<p>Ember의 모듈 화면에서 이 게임을 열어 온라인 방을 만들 수 있습니다.</p>
 					{/if}
@@ -168,7 +187,9 @@
 					<h1><img src={asset('ui/sky-blitz-title.png')} alt="Sky Blitz" width="56" height="13" /></h1>
 					<div class="title-actions">
 						<button class="pixel-button pixel-button--primary" disabled={!status.canStart} onclick={startGame}>게임 시작</button>
-						<button class="pixel-button" onclick={() => { menuView = 'online'; }}>온라인 협동</button>
+						<button class="pixel-button" disabled={opening || closing} onclick={() => openConnection('online')}>온라인 협동</button>
+						{#if embedded}<button class="pixel-button" disabled={opening || closing} onclick={()=>openConnection('controller')}>휴대폰 컨트롤러 연결</button>
+							{#if !secureContext}<small>{sensorContextHint}</small>{/if}{/if}
 						<button class="pixel-button" disabled={controlsOpening} onclick={openControls} aria-describedby={embedded ? 'controls-hint' : undefined}>조작 정보</button>
 						{#if embedded}<small id="controls-hint">키보드와 게임패드 버튼을 변경합니다.</small>{/if}
 						{#if controlsMessage}<p class="pixel-panel" role="status">{controlsMessage}</p>{/if}

@@ -3,8 +3,16 @@
 	import { asset } from '$app/paths';
 	import { startTraining, type FlightStatus } from '../flight/training';
 	import { joinStateRoom, neutral } from './session';
+	import { sensorContextHint } from './sensor-context';
+	import Invite from './Invite.svelte';
+	import { mergeControls } from './controls';
 	import { connectEmberModule } from './ember-sdk';
 
+	let controllerUrl = $state('');
+	let pairingOpen = $state(false);
+	let secureContext=$state(false);
+	let pairedInput = neutral;
+	let pairedAt=0;
 	let canvas: HTMLCanvasElement;
 	let game: ReturnType<typeof startTraining> | undefined;
 	let connection: Awaited<ReturnType<typeof joinStateRoom>> | undefined;
@@ -33,6 +41,7 @@
 		left={x:Math.max(-1,Math.min(1,(event.clientX-bounds.left)/bounds.width*2-1)),y:Math.max(-1,Math.min(1,(event.clientY-bounds.top)/bounds.height*2-1))};
 	}
 	onMount(()=>{
+		secureContext=window.isSecureContext;
 		let stopped=false;
 		const embedded=parent!==window;
 		let bridge: Awaited<ReturnType<typeof connectEmberModule>> | undefined;
@@ -41,9 +50,9 @@
 			status=value;
 		},()=>{message='게임 모델을 불러오지 못했습니다.';failure=true;},true);
 		game.suspendInput(true);
-		const readControls = ()=>{
+		const readControls = (includePaired = true)=>{
 			if(settingsOpen || chatOpen || !connected || document.activeElement?.tagName==='INPUT')return neutral;
-			const input=game?.readControls()??neutral;
+			const input=mergeControls(game?.readControls()??neutral,includePaired && performance.now()-pairedAt<500?pairedInput:neutral);
 			return {...input,targetId:game?.remoteTargetId() ?? 0,pitch:-left.y||input.pitch,yaw:-left.x||input.yaw,
 				throttle:Number(buttons.has('accelerate'))-Number(buttons.has('brake'))||input.throttle,
 				missile:buttons.has('missile')||input.missile,torpedo:buttons.has('torpedo')||input.torpedo,
@@ -67,7 +76,9 @@
 				}
 			});
 			const joined=await joinStateRoom(api,{
-				read:readControls,
+				read:()=>readControls(false),
+				paired:url=>{controllerUrl=url;},
+				controllerInput:controls=>{pairedInput=controls;pairedAt=performance.now();},
 				world:state=>game?.receiveWorld(state),
 				sound:(event,slot)=>game?.playRemoteSound(event,slot),
 				status:(text,ready)=>{message=text;connected=ready;failure=!ready;if(!ready)reset();},
@@ -99,6 +110,10 @@
 </script>
 
 <main>
+	{#if controllerUrl}
+		<button class="pair pixel-button" onclick={()=>{pairingOpen=!pairingOpen;}}>휴대폰 컨트롤러 연결</button>
+		{#if pairingOpen}<section class="pair-panel pixel-panel"><p>{sensorContextHint}</p>{#if !secureContext}<p>현재 PC는 비보안 환경입니다. 휴대폰에서 열린 페이지의 보안 환경을 확인하세요.</p>{/if}<Invite title="이 PC의 휴대폰 컨트롤러" url={controllerUrl}/><button class="pixel-button" onclick={()=>{pairingOpen=false;}}>닫기</button></section>{/if}
+	{/if}
 	<canvas bind:this={canvas} tabindex="0" aria-label="참가자 비행 화면"></canvas>
 	{#if !connected || failure}
 		<section class="connection pixel-panel" role="status">
@@ -132,6 +147,8 @@
 	.touch{display:none;position:absolute;bottom:72px;left:12px;right:12px;justify-content:space-between;align-items:end;pointer-events:none}
 	.stick{width:100px;height:100px;display:grid;place-items:center;background:#112b36bb;border:2px solid var(--ui-teal);touch-action:none;pointer-events:auto}
 	.actions{display:flex;flex-wrap:wrap;gap:6px;max-width:220px}.actions button{pointer-events:auto;touch-action:none}
+	.pair{position:absolute;top:8px;left:50%;transform:translateX(-50%);z-index:2}
+	.pair-panel{position:absolute;top:52px;left:50%;transform:translateX(-50%);z-index:3;padding:12px;max-height:80dvh;overflow:auto}
 	.sound{position:absolute;right:64px;bottom:12px}
 	@media(pointer:coarse){.touch{display:flex}}
 </style>

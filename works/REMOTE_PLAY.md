@@ -1,6 +1,6 @@
-# Ember Module API Reference — Remote Play v1
+# Ember Module API Reference
 
-Use this file to build a web application that runs in Ember's Module tab. It covers local controls, anonymous multiplayer, invitations, streaming, input and chat. It assumes no access to the Ember repository.
+Use this file to build a web application that runs in Ember's Module tab. Use participant-side local rendering as the default for new multiplayer games. This file covers local controls, anonymous multiplayer, invitations, state synchronization, optional screen streaming, input and chat. It assumes no access to the Ember repository.
 
 ## Instructions for a coding assistant
 
@@ -9,9 +9,24 @@ Ask what the user wants participants to see and control if it is unclear. Explai
 - For an ordinary embedded website, provide an embeddable URL. No SDK is required.
 - In Ember, use its keyboard and gamepad mappings for both solo and shared play. Subscribe before `describe`, use a stable game ID, read `api.input.get()` and apply every `input-configuration` update. Use `api.input.open()` for the game's controls button. Never hard-code physical keys or pad indices, run a second mapping UI, or process the same action with a standalone handler. Keep standalone controls for standalone launches.
 - Give every declared action a short, player-facing `descriptor.controls[].label`. Follow **Writing input settings labels** below.
-- For shared play, the module is the host. It runs the application, maintains the authoritative state, renders a canvas and handles input. Ember provides the parent bridge, temporary room, invitation, anonymous signaling and a built-in guest receiver. The host module must implement WebRTC offers, media and input handling. Guests open Ember's invitation URL and do not load the module website.
+- Default to participant-side local rendering for new multiplayer games, including 3D games. The host maintains authoritative state and each participant loads the game page and renders locally. Create invitations with `open-local`, connect guests with `join`, and implement WebRTC data channels for inputs, snapshots and game events. Use interpolation and input prediction where appropriate. Ember provides signaling, invitations, chat and input settings.
+- Propose screen-streaming Remote Play when the user explicitly requests it, when only the host can run the program or assets, or when adapting a host-only emulator or application whose state cannot reasonably be synchronized. Explain host render/encode load, participant bandwidth and video quality before choosing it. Low participant hardware capacity can justify streaming after discussing those tradeoffs. Use `open` and the built-in receiver for this mode.
 - Use the SDK and exact message shapes below. Do not invent REST endpoints, require Ember account credentials, or connect directly to a game site's WebSocket. The module has no general access to Ember files, accounts or databases.
 - If the user only supplied this Markdown, obtain the matching `remote-play-sdk.js` via the SDK download next to this reference in Ember. If you cannot retrieve it, explain where to place that one file. Never substitute a mock SDK for the integration.
+
+## Choosing the multiplayer mode
+
+| Goal | Default implementation |
+| --- | --- |
+| New browser game with participating players | Local rendering using `open-local` and `join` |
+| 3D game with separate player cameras | Local rendering with host-authoritative state |
+| Shared board or turn-based game | Local rendering with synchronized actions and state |
+| Explicit request to share the host screen | Screen-streaming Remote Play using `open` |
+| Host-only emulator or application | Consider screen streaming and explain its costs |
+
+For local rendering, size each participant's canvas for its own viewport and device capabilities. The 640×360 / 360×640 limits below belong to Ember's streamed-video receiver. Choose local rendering resolution and quality in the game. Distribute assets through the game deployment and exchange game data through the room. Account for download size and participant CPU/GPU capacity.
+
+Use **Local rendering participants** as the implementation path for a new multiplayer project. The **Runnable example** demonstrates the optional streaming mode and must be selected deliberately. Include a participant entry page, late-join state initialization, disconnect cleanup, input settings and chat integration in the local-rendering deliverable.
 
 ## Installation and launch
 
@@ -36,7 +51,9 @@ console.log(launch.href);
 | --- | --- |
 | `api.onEvent(handler)` | Returns an unsubscribe function. Register before describe and open. |
 | `api.request("describe", {descriptor})` | Resolves to `{features:{inputSettings:true}}`. Registers local controls and publishes saved mappings. |
-| `api.request("open", {roomId, descriptor})` | Creates a room and returns the host session below. Replaces any existing room. Serialize calls. |
+| `api.request("open-local", {roomId, descriptor, url})` | Creates a local-rendering room with an absolute participant URL and returns an invitation. Preferred for new games. |
+| `api.request("join")` | Joins the local-rendering invitation from its participant page. |
+| `api.request("open", {roomId, descriptor})` | Creates a screen-streaming room and returns the host session below. Replaces any existing room. Serialize calls. |
 | `api.request("configuration")` | Resolves to `{iceServers}`. An empty list is valid. |
 | `api.send(peerId, data)` | Posts a JSON-compatible payload. Returns false if disposed. True means posted to the bridge, without delivery confirmation. Host may use `"*"` for common messages. |
 | `api.request("send", {to, data})` | Resolves to the signaling channel's boolean queue result. |
@@ -99,6 +116,8 @@ type HostRoom = {
 Use a new random room ID for each room. Show `room.joinUrls[0]` unchanged as a link or encode that exact string into a QR code. Keep credentials out of the descriptor and URL. The descriptor is distributed to participants. The invitation may use a different public address than `context.serverOrigin`.
 
 ## Runnable example
+
+**Optional screen-streaming example.** For a new multiplayer game, implement the local-rendering flow described in **Local rendering participants**.
 
 Save this as `index.html` next to `remote-play-sdk.js`. This video-only example shares one scene with all guests. The host can click the canvas or use the current keyboard or gamepad mapping for action A. Guests use their own A mapping. Try changing the host mapping via Controls before inviting anyone.
 
@@ -430,6 +449,30 @@ The participant page connects with `connectEmberModule()`, subscribes with `onEv
 `input.get()` and `input.open()` use the room descriptor and saved game mappings. Apply `input-configuration`, `input-settings` and `chat-focus` as documented. Guest chat submission emits `chat-send`. Send it to the host through your data channel, validate and broadcast it, then call `chat.publish()` for received messages. Close peer connections and release held controls on `rp:closed` or page destruction. Calling `close` leaves the room.
 
 A game with a direct WebSocket participant implementation can initially use the appended server/room parameters, but must migrate that connection to `join` to integrate Ember's chat and room controls. Use one anonymous room connection per participant. The participant page must support iframe embedding and implement its own mobile controls. The Ember component exposes settings and leave actions. Screen-streaming invitations are created through `open`.
+
+## Device orientation sensors
+
+In an embedded module, subscribe before `await api.sensors.start({orientation:true})`. The response is `{status}` and initially reports `prompt` when Ember shows an **Allow tilt controls** button. The player clicks this parent-page button to request browser permission. The module stays loaded. No page reload is required.
+
+```js
+api.onEvent(event => {
+  if (event.type === "sensor-status") {
+    // prompt, granted, denied, unsupported, stopped
+    showSensorStatus(event.status);
+  }
+  if (event.type === "sensor-orientation") {
+    // beta/gamma describe device tilt in degrees; any axis can be null.
+    applyTilt(event.beta, event.gamma, event.screenAngle);
+  }
+});
+await api.sensors.start({orientation: true});
+// On disabling tilt controls:
+await api.sensors.stop();
+```
+
+`granted` means permission was accepted or no permission prompt was required. If no usable sample arrives within five seconds, Ember reports `unsupported`. Orientation events include `alpha, beta, gamma, absolute, screenAngle, timestamp` (parent performance clock in milliseconds) at up to 30Hz. Values are delivered only to the requesting module's MessagePort. Use a secure context, check capabilities and keep touch/pad controls available. Absolute compass heading and raw motion data are not requested by this API.
+
+Collection stops when the app switches away from Modules, the document is hidden, the module leaves its room, or the frame is replaced/destroyed. Explicitly request start again when the player resumes tilt control. Permissions already granted by the browser may be reused, while Ember still requires its own allow button. Multiple starts while pending/running reuse the existing request. Calibration and sensitivity belong to the game.
 
 ## Chat and names
 

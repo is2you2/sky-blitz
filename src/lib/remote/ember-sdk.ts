@@ -1,7 +1,16 @@
 import type { FlightBindings } from '../flight/input';
 import { connectEmberModule as connect } from './remote-play-sdk.js';
 
+export type SensorStatus = 'prompt' | 'granted' | 'denied' | 'unsupported' | 'stopped';
+
 export type ModuleEvent = {
+	status?: SensorStatus;
+	alpha?: number | null;
+	beta?: number | null;
+	gamma?: number | null;
+	absolute?: boolean;
+	screenAngle?: number;
+	timestamp?: number;
 	type: string;
 	config?: FlightBindings;
 	peerId?: string;
@@ -28,6 +37,7 @@ export type RemoteDescriptor = {
 };
 
 type EmberModule = {
+	sensors: { start(options?: { orientation: boolean }): Promise<{status:SensorStatus}>; stop(): Promise<unknown> };
 	chat: { open(): Promise<unknown>; publish(message: {from: number; text: string; timestamp: string; name?: string}): Promise<unknown> };
 	input: {
 		get(): Promise<{ buttons: string[]; axes: string[]; config: FlightBindings }>;

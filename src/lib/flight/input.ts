@@ -113,4 +113,4 @@ export function bindFlightInput(restart: () => void) {
 	};
 }
 
-export type FlightControls = ReturnType<ReturnType<typeof bindFlightInput>['read']> & { targetId?: number };
+export type FlightControls = ReturnType<ReturnType<typeof bindFlightInput>['read']> & { targetId?: number; attitude?: import('./attitude').Attitude; calibration?: number };

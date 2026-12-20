@@ -1,3 +1,5 @@
+import { validAttitude, anchoredAttitude, type Attitude } from '../flight/attitude';
+import { mergeControls } from './controls';
 import type { WorldState, SoundEvent } from './state-protocol';
 import type { FlightControls } from '../flight/input';
 import { connectEmberModule, type ModuleEvent, type RemoteDescriptor } from './ember-sdk';
@@ -44,7 +46,8 @@ export async function prepareEmberModule(onEvent: (event: ModuleEvent) => void) 
 		throw error;
 	}
 }
-type PilotOutput = { snapshot: () => WorldState; resize: (width: number, height: number) => void; close: () => void };
+type CraftAttitude = {id:number;q:Attitude};
+type PilotOutput = { attitude: () => CraftAttitude; snapshot: () => WorldState; resize: (width: number, height: number) => void; close: () => void };
 type HostRoom = {
 	joinUrls: string[];
 	context: { version: 1; serverOrigin: string; signalingPath: string };
@@ -53,7 +56,7 @@ type HostRoom = {
 
 type Peer = {
 	id: string; pc: RTCPeerConnection; generation: number;
-	slot: number; state?: RTCDataChannel; events?: RTCDataChannel; input: ReturnType<typeof readInput>; output?: PilotOutput; viewerReady: boolean; restartPending?: boolean; offering?: boolean; timer?: ReturnType<typeof setTimeout>;
+	slot: number; controller: boolean; anchor?: CraftAttitude; calibration?: number; controllerSequence?: number; controllerSentAt?: number; controllerForwarded?: string; pairingToken?: string; state?: RTCDataChannel; events?: RTCDataChannel; input: ReturnType<typeof readInput>; output?: PilotOutput; viewerReady: boolean; restartPending?: boolean; offering?: boolean; timer?: ReturnType<typeof setTimeout>;
 };
 
 function randomCode(bytes: number) {
@@ -109,7 +112,7 @@ function readInput() {
 				lastSequence = data.sequence;
 				receivedAt = performance.now();
 				snapshot = { ...neutral, pitch: axis(controls.pitch), yaw: axis(controls.yaw), roll: axis(controls.roll),
-					throttle: axis(controls.throttle), targetId: Number.isSafeInteger(controls.targetId) && Number(controls.targetId) >= 0 ? Number(controls.targetId) : undefined, missile: controls.missile === true, torpedo: controls.torpedo === true,
+					throttle: axis(controls.throttle), attitude: validAttitude(controls.attitude), calibration: Number.isSafeInteger(controls.calibration) && Number(controls.calibration)>=0 ? Number(controls.calibration) : undefined, targetId: Number.isSafeInteger(controls.targetId) && Number(controls.targetId) >= 0 ? Number(controls.targetId) : undefined, missile: controls.missile === true, torpedo: controls.torpedo === true,
 					flare: controls.flare === true, switchUnit: controls.switchUnit === true };
 				return;
 			}
@@ -128,12 +131,12 @@ function readInput() {
 				axes.set(data.axis, sources);
 			}
 		},
-		value(): FlightControls {
+		value(consume = true): FlightControls {
 			if (snapshot) {
 				if (performance.now() - receivedAt >= 500) return neutral;
 				const current = {...snapshot, ...actions};
 				for (const action of pulses) current[action] = true;
-				pulses.clear();
+				if(consume)pulses.clear();
 				return current;
 			}
 			const down = (id: string) => [...buttons.values()].includes(id);
@@ -196,7 +199,9 @@ function emberOrigin(value: string) {
 export async function openSkyRoom(
 	ember: EmberModule, addPilot: (slot: number, controls: () => FlightControls) => PilotOutput,
 	onClose: (reason: string) => void,
-	subscribeSound: (listener: (event: SoundEvent) => void) => () => void
+	subscribeSound: (listener: (event: SoundEvent) => void) => () => void,
+	setController: (read: () => FlightControls) => void,
+	localAttitude: () => CraftAttitude
 ) {
 	const roomId = randomCode(6);
 	let mobileUrl: string;
@@ -229,6 +234,29 @@ export async function openSkyRoom(
 	}
 
 	const peers = new Map<string, Peer>();
+	const hostPairingToken = randomCode(16);
+	const controllerFor = (slot: number) => [...peers.values()].find(peer=>peer.controller && peer.slot===slot);
+	function controllerValue(slot:number,consume=true): FlightControls {
+		const controller=controllerFor(slot);
+		if(!controller)return neutral;
+		const controls=controller.input.value(consume);
+		if(!controls.attitude)return controls;
+		const craft=slot===0?localAttitude():[...peers.values()].find(peer=>!peer.controller&&peer.slot===slot)?.output?.attitude();
+		if(!craft)return neutral;
+		if(!controller.anchor||controller.anchor.id!==craft.id||controller.calibration!==controls.calibration) {
+			controller.anchor=craft;controller.calibration=controls.calibration;
+		}
+		return {...controls,attitude:anchoredAttitude(controller.anchor.q,controls.attitude)};
+	}
+	setController(()=>controllerValue(0));
+	function controllerUrl(token: string) {
+		const invite=new URL(mobileUrl);
+		const page=new URL(invite.searchParams.get('participant')!);
+		page.searchParams.set('play','controller');
+		page.searchParams.set('pair',token);
+		invite.searchParams.set('participant',page.href);
+		return invite.href;
+	}
 	const handlers = new Map<string, ReturnType<typeof setSignalHandler>>();
 	let generation = 0;
 	let closed = false;
@@ -250,6 +278,20 @@ export async function openSkyRoom(
 	}
 	const stateTimer = setInterval(() => {
 		for (const peer of peers.values()) {
+			if(peer.controller) {
+				if(peer.events?.readyState==='open' && peer.events.bufferedAmount<8192 && performance.now()-(peer.controllerSentAt??0)>1000) {peer.events.send(JSON.stringify({type:'controller-status',slot:peer.slot}));peer.controllerSentAt=performance.now();}
+				continue;
+			}
+			const controller=controllerFor(peer.slot);
+			if((controller || peer.controllerForwarded) && peer.state?.readyState==='open' && peer.state.bufferedAmount<4096) {
+				const controls=controllerValue(peer.slot,false);
+				const encoded=JSON.stringify(controls);
+				if(encoded!==peer.controllerForwarded || performance.now()-(peer.controllerSentAt??0)>=100) {
+					peer.controllerSequence=(peer.controllerSequence??0)+1;
+					peer.state.send(JSON.stringify({type:'controller-input',sequence:peer.controllerSequence,controls}));
+					peer.controllerForwarded=controller?encoded:undefined;peer.controllerSentAt=performance.now();
+				}
+			}
 			if (!peer.viewerReady || peer.state?.readyState !== 'open' || peer.state.bufferedAmount > 32768) continue;
 			const snapshot = peer.output?.snapshot();
 			if (snapshot) peer.state.send(JSON.stringify(snapshot));
@@ -257,7 +299,7 @@ export async function openSkyRoom(
 	}, 50);
 	const detachSound = subscribeSound((event) => {
 		for (const peer of peers.values()) {
-			if (peer.events?.readyState === 'open' && peer.events.bufferedAmount < 65536) peer.events.send(JSON.stringify(event));
+			if (!peer.controller && peer.events?.readyState === 'open' && peer.events.bufferedAmount < 65536) peer.events.send(JSON.stringify(event));
 		}
 	});
 
@@ -268,22 +310,32 @@ export async function openSkyRoom(
 		handlers.delete(id);
 		clearTimeout(peer.timer);
 		peer.input.clear();
-		chatTimes.delete(peer.slot);
+		if (!peer.controller) {
+			chatTimes.delete(peer.slot);
+			for(const other of peers.values()) if(other.controller && other.slot===peer.slot) drop(other.id);
+		}
 		peer.pc.close();
 		peer.output?.close();
 	}
 
 	async function join(id: string, data: Packet) {
 		if (peers.has(id)) return;
-		if (data.client !== 'sky-state') throw Error('Sky Blitz의 플레이어 초대 링크로 접속해 주세요.');
-		const slot = [1, 2, 3].find((value) => ![...peers.values()].some((peer) => peer.slot === value));
+		const controller = data.client === 'sky-controller';
+		if (!controller && data.client !== 'sky-state') throw Error('Sky Blitz의 플레이어 초대 링크로 접속해 주세요.');
+		let slot: number | undefined;
+		if(controller) {
+			if(data.pair===hostPairingToken) slot=0;
+			else slot=[...peers.values()].find(peer=>!peer.controller && peer.pairingToken===data.pair)?.slot;
+			if(slot===undefined)throw Error('컨트롤러 연결 링크가 만료되었거나 잘못되었습니다.');
+			if(controllerFor(slot))throw Error('이미 휴대폰 컨트롤러가 연결되어 있습니다.');
+		} else slot = [1, 2, 3].find(value=>![...peers.values()].some(peer=>!peer.controller && peer.slot===value));
 		if (slot === undefined) throw Error('플레이어 정원이 찼습니다.');
 		const pc = new RTCPeerConnection(config);
 		const input = readInput();
-		const peer: Peer = { id, pc, input, generation: ++generation, slot, viewerReady: false };
+		const peer: Peer = { id, pc, input, generation: ++generation, slot, controller, pairingToken: controller ? undefined : randomCode(16), viewerReady: false };
 		peers.set(id, peer);
 		handlers.set(id, setSignalHandler(pc));
-		peer.output = addPilot(slot, () => input.value());
+		if(!controller) peer.output = addPilot(slot, () => mergeControls(input.value(),controllerValue(peer.slot)));
 		resizePilot(peer.output, parse(data.viewport));
 		const channel = pc.createDataChannel('state', { ordered: false, maxRetransmits: 0 });
 		const events = pc.createDataChannel('events', { ordered: true });
@@ -313,7 +365,7 @@ export async function openSkyRoom(
 		};
 		const signal = (message: unknown) => send(id, { type: 'signal', generation: peer.generation, signal: message });
 		pc.onicecandidate = ({ candidate }) => { if (candidate) signal({ type: 'ice', candidate: candidate.toJSON() }); };
-		send(id, { type: 'joined', playerId: slot, generation: peer.generation, rtcConfiguration: config });
+		send(id, { type: 'joined', playerId: slot, generation: peer.generation, rtcConfiguration: config, controllerUrl: peer.pairingToken ? controllerUrl(peer.pairingToken) : undefined });
 		peer.offering = true;
 		try {
 			await pc.setLocalDescription(await pc.createOffer());
@@ -382,6 +434,7 @@ export async function openSkyRoom(
 		closed = true;
 		clearInterval(stateTimer);
 		detachSound();
+		setController(()=>neutral);
 		for (const id of peers.keys()) drop(id);
 		unsubscribe();
 	}
@@ -392,10 +445,13 @@ export async function openSkyRoom(
 		await ember.request('close');
 	}
 
-	return { inviteUrl: mobileUrl, serverOrigin: endpoint.origin, openChat: () => ember.chat.open(), close };
+	return { inviteUrl: mobileUrl, controllerUrl: controllerUrl(hostPairingToken), serverOrigin: endpoint.origin, openChat: () => ember.chat.open(), close };
 }
 
 export async function joinStateRoom(ember: EmberModule, options: {
+	controllerToken?: string;
+	paired?: (url: string) => void;
+	controllerInput?: (controls: FlightControls) => void;
 	read: () => FlightControls;
 	world: (state: WorldState) => void;
 	sound: (event: SoundEvent, slot: number) => void;
@@ -404,7 +460,7 @@ export async function joinStateRoom(ember: EmberModule, options: {
 }) {
 	const pc = new RTCPeerConnection();
 	const signalHandler = setSignalHandler(pc);
-	let host = '', generation = 0, slot = 0, inputSequence = 0;
+	let host = '', generation = 0, slot = 0, inputSequence = 0, controllerSequence = -1;
 	let state: RTCDataChannel | undefined, events: RTCDataChannel | undefined;
 	let closed = false, lastWorldAt = performance.now();
 	let lastActions = '';
@@ -452,6 +508,7 @@ export async function joinStateRoom(ember: EmberModule, options: {
 			return;
 		}
 		if (packet.type === 'joined') {
+			if(typeof packet.controllerUrl==='string') options.paired?.(packet.controllerUrl);
 			generation = Number(packet.generation);
 			slot = Number(packet.playerId);
 		}
@@ -479,6 +536,14 @@ export async function joinStateRoom(ember: EmberModule, options: {
 				options.world(packet as unknown as WorldState);
 				options.status('연결됨',true);
 			}
+			if (packet.type === 'controller-status' && options.controllerToken) {
+				lastWorldAt=performance.now();options.status('PC 컨트롤러 연결됨',true);
+			}
+			if (packet.type === 'controller-input' && Number.isSafeInteger(packet.sequence) && Number(packet.sequence)>controllerSequence) {
+				controllerSequence=Number(packet.sequence);
+				const controls=parse(packet.controls);
+				options.controllerInput?.({...neutral,...controls,attitude:validAttitude(controls?.attitude)} as FlightControls);
+			}
 			if (packet.type === 'sound') options.sound(packet as unknown as SoundEvent,slot);
 			if (packet.type === 'chat') options.chat(packet as unknown as {from:number;text:string;timestamp:string});
 		};
@@ -505,7 +570,7 @@ export async function joinStateRoom(ember: EmberModule, options: {
 		if (!joined.hostId || !Array.isArray(joined.rtcConfiguration?.iceServers)) throw Error('Ember 참가 정보를 확인할 수 없습니다.');
 		host = joined.hostId;
 		pc.setConfiguration(joined.rtcConfiguration);
-		send({type:'join',client:'sky-state',viewport:viewport()});
+		send({type:'join',client:options.controllerToken?'sky-controller':'sky-state',pair:options.controllerToken,viewport:viewport()});
 		for (const event of queued.splice(0)) receive(event);
 		if (closed) throw Error('Ember 방 연결이 종료됐습니다.');
 	} catch (error) { close(); throw error; }
