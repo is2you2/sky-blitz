@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { Quaternion } from 'three';
-	import { relativeAttitude, sensorAttitude } from '../flight/attitude';
+	import type { Quaternion } from 'three';
+	import { createTiltSteering, sensorAttitude } from '../flight/attitude';
 	import { sensorAvailability } from './sensor-context';
 	import { bindFlightInput } from '../flight/input';
 	import { connectEmberModule, type ModuleEvent, type SensorStatus } from './ember-sdk';
@@ -23,6 +23,8 @@
 	const panelOpen=$derived(settingsOpen||!connected||(!sensorReady&&!buttonsOnly));
 	let startSensors:()=>Promise<void>=async()=>{};
 	let recenter:()=>void=()=>{};
+	let alignFront:()=>void=()=>{};
+	let frontAligned=$state(false);
 	let stopSensors:()=>void=()=>{};
 	const leftActions=[['missile','미사일'],['torpedo','어뢰'],['brake','감속']];
 	const rightActions=[['flare','플레어'],['accelerate','가속'],['switchUnit','기체 전환']];
@@ -35,8 +37,12 @@
 	}
 	onMount(()=>{
 		let stopped=false;
-		let pose:Quaternion|undefined,neutralPose:Quaternion|undefined,lastSample=0,calibration=0;
+		let pose:Quaternion|undefined,lastSample=0,calibration=0;
+		let hasReference=false;
+		const steering=createTiltSteering();
+		let lastControlAt=performance.now();
 		let firstSample=false;
+		let alignmentTimer:ReturnType<typeof setTimeout>|undefined;
 		let bridge:Awaited<ReturnType<typeof connectEmberModule>>|undefined;
 		let statusUpdates=0,lastParentTimestamp=-Infinity,parentAngle=0;
 		let hasParentAngle=false;
@@ -45,13 +51,21 @@
 		const orientation=()=>parentAngle+layout.rotation;
 		recenter=()=>{
 			if(!pose || performance.now()-lastSample>500){sensorMessage='센서 측정값을 기다리는 중입니다.';return;}
-			neutralPose=pose.clone();calibration++;sensorReady=true;settingsOpen=false;reset();
-			sensorMessage='현재 자세를 중립으로 설정했습니다.';
+			hasReference=true;steering.calibrate(pose);calibration++;sensorReady=true;settingsOpen=false;reset();
+			sensorMessage='좌우 선회 중립을 설정했습니다. 화면을 위로 향하면 수평 비행합니다.';
+		};
+		alignFront=()=>{
+			if(!sensorEnabled||!sensorReady||!pose||performance.now()-lastSample>250)return;
+			steering.alignFront(pose);
+			lastControlAt=performance.now();
+			frontAligned=true;
+			clearTimeout(alignmentTimer);
+			alignmentTimer=setTimeout(()=>{frontAligned=false;},1000);
 		};
 		function applyStatus(status:SensorStatus) {
 			if(stopped)return;
 			if(status==='granted'){sensorEnabled=true;sensorMessage='센서 측정값을 기다리는 중입니다.';return;}
-			sensorEnabled=false;sensorReady=false;hasSample=false;pose=undefined;neutralPose=undefined;reset();
+			sensorEnabled=false;sensorReady=false;hasSample=false;pose=undefined;hasReference=false;reset();
 			const text={prompt:'Ember의 기울임 조종 허용 버튼을 눌러 주세요.',denied:'센서 권한이 거부되었습니다. 센서를 다시 시작해 Ember에서 허용해 주세요.',unsupported:'자세 센서를 사용할 수 없거나 측정값이 없습니다. 기기와 보안 환경을 확인해 주세요.',stopped:'자세 조종이 중지되었습니다. 센서를 다시 시작하세요.'};
 			sensorMessage=text[status];
 		}
@@ -73,7 +87,7 @@
 			if(firstSample){firstSample=false;recenter();}
 		};
 		stopSensors=()=>{
-			sensorEnabled=false;sensorReady=false;hasSample=false;firstSample=false;pose=undefined;neutralPose=undefined;reset();
+			sensorEnabled=false;sensorReady=false;hasSample=false;firstSample=false;pose=undefined;hasReference=false;reset();
 			sensorMessage='자세 조종이 중지되었습니다. 센서를 다시 시작하세요.';
 			void bridge?.sensors.stop().catch(()=>{});
 		};
@@ -81,7 +95,7 @@
 			const reason=sensorAvailability();
 			if(reason){unavailable=reason;return;}
 			if(!bridge)return;
-			buttonsOnly=false;unavailable='';sensorEnabled=false;sensorReady=false;firstSample=true;pose=undefined;neutralPose=undefined;hasSample=false;hasParentAngle=false;
+			buttonsOnly=false;unavailable='';sensorEnabled=false;sensorReady=false;firstSample=true;pose=undefined;hasReference=false;hasSample=false;hasParentAngle=false;
 			raw.fill(0);reset();
 			try{
 				const previous=statusUpdates;
@@ -89,7 +103,7 @@
 				if(!stopped&&previous===statusUpdates)applyStatus(response.status);
 			}catch(error){if(!stopped){sensorMessage=error instanceof Error?error.message:String(error);sensorEnabled=false;sensorReady=false;}}
 		};
-		const screenChanged=()=>{neutralPose=undefined;pose=undefined;hasSample=false;sensorReady=false;firstSample=false;sensorMessage='화면 방향이 변경되었습니다. 중립 자세를 다시 설정하세요.';reset();};
+		const screenChanged=()=>{hasReference=false;pose=undefined;hasSample=false;sensorReady=false;firstSample=false;sensorMessage='화면 방향이 변경되었습니다. 중립 자세를 다시 설정하세요.';reset();};
 		const resize=()=>{
 			const bounds=viewport.getBoundingClientRect();
 			const previous=layout.rotation;
@@ -124,9 +138,11 @@
 			const joined=await joinStateRoom(api,{
 				controllerToken:token,
 				read:()=>{
+					const now=performance.now();
+					const dt=(now-lastControlAt)/1000;lastControlAt=now;
 					if(!connected||blocked||panelOpen||document.hidden)return neutral;
 					const down=(action:string)=>[...held.values()].includes(action);
-					return mergeControls(keyboard.read(),{...neutral,attitude:sensorReady&&pose&&neutralPose&&performance.now()-lastSample<250?relativeAttitude(neutralPose,pose):undefined,calibration,
+					return mergeControls(keyboard.read(),{...neutral,attitude:sensorReady&&pose&&hasReference&&performance.now()-lastSample<250?steering.update(pose,dt):undefined,calibration,
 						throttle:Number(down('accelerate'))-Number(down('brake')),missile:down('missile'),
 						torpedo:down('torpedo'),flare:down('flare'),switchUnit:down('switchUnit')});
 				},
@@ -143,7 +159,7 @@
 		})().catch(error=>{if(!stopped){message=String(error);connected=false;connection?.close();}});
 		const hidden=()=>{if(document.hidden)stopSensors();};
 		window.addEventListener('blur',reset);document.addEventListener('visibilitychange',hidden);
-		return()=>{stopped=true;observer.disconnect();clearInterval(stale);window.removeEventListener('blur',reset);document.removeEventListener('visibilitychange',hidden);reset();keyboard.dispose();detach?.();void bridge?.sensors.stop().catch(()=>{});connection?.close();bridge?.dispose();};
+		return()=>{stopped=true;clearTimeout(alignmentTimer);observer.disconnect();clearInterval(stale);window.removeEventListener('blur',reset);document.removeEventListener('visibilitychange',hidden);reset();keyboard.dispose();detach?.();void bridge?.sensors.stop().catch(()=>{});connection?.close();bridge?.dispose();};
 	});
 </script>
 <main bind:this={viewport} class="viewport" oncontextmenu={event=>event.preventDefault()}>
@@ -159,6 +175,7 @@
 			{/each}
 			<div class="rail">
 				<span class="nose" aria-label="기수 방향">▲</span>
+				<button class="utility front" aria-label="앞 재정렬" title="현재 휴대폰 방향을 선회 중립으로 설정" disabled={!sensorReady} onclick={()=>alignFront()}>{frontAligned ? '정렬됨' : '앞 재정렬'}</button>
 				<button class="utility" aria-label="컨트롤러 설정" onclick={()=>{reset();settingsOpen=true;}}>⚙</button>
 				<button class="utility" aria-label="전체 화면" onclick={()=>fullscreen()}>⛶</button>
 				<span class="ready-light" aria-label="자세 조종 중"></span>
@@ -188,12 +205,13 @@
 <style>
 	.viewport{position:fixed;inset:0;overflow:hidden;background:var(--ui-ink);color:var(--ui-text);user-select:none;touch-action:none;overscroll-behavior:none;-webkit-touch-callout:none}
 	.surface{position:absolute;top:50%;left:50%;transform-origin:center;overflow:hidden}
-	.pad{position:absolute;inset:0;display:grid;grid-template-columns:minmax(0,1fr) clamp(40px,7%,64px) minmax(0,1fr);padding:8px;gap:8px;box-sizing:border-box}.disabled{opacity:.4}
+	.pad{position:absolute;inset:0;display:grid;grid-template-columns:minmax(0,1fr) clamp(48px,7%,64px) minmax(0,1fr);padding:8px;gap:8px;box-sizing:border-box}.disabled{opacity:.4}
 	.hand{display:grid;grid-template-rows:2fr 1fr 1fr;gap:8px;min-width:0;min-height:0}.left{grid-column:1}.right{grid-column:3}
 	.action{width:100%;height:100%;min-height:0;border:4px solid var(--ui-line);background:#193946;color:var(--ui-text);font:inherit;font-size:clamp(20px,5dvh,36px);font-weight:bold;touch-action:none;-webkit-tap-highlight-color:transparent;cursor:pointer}
 	.action.primary{font-size:clamp(28px,7dvh,48px)}.action.missile{border-color:var(--ui-gold);background:#564a2a;color:#ffe9a3}.action.flare{border-color:var(--ui-teal);background:#1c514f;color:#b5fff1}
 	.action.pressed{background:var(--ui-gold);color:var(--ui-ink);border-color:#fff4d8;box-shadow:inset 0 0 0 6px var(--ui-ink)}
 	.rail{grid-column:2;grid-row:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px}.utility{width:100%;min-height:48px;background:var(--ui-panel);color:var(--ui-text);border:2px solid var(--ui-line);font:inherit;font-size:24px;touch-action:none;cursor:pointer}
+	.utility.front{min-height:72px;font-size:14px;line-height:1.4;word-break:normal;white-space:normal;padding:4px 2px}
 	.nose{position:absolute;top:12px;color:var(--ui-teal);font-size:22px}.ready-light{position:absolute;bottom:16px;width:10px;height:10px;background:var(--ui-teal)}
 	.setup{position:absolute;inset:0;background:#10232ce8;display:grid;place-items:center;padding:12px;box-sizing:border-box;overflow:auto}
 	.setup-panel{padding:16px;display:grid;gap:12px;width:min(440px,85%);max-height:100%;overflow:auto;box-sizing:border-box}.setup h1{margin:0;font-size:18px;color:var(--ui-gold)}.setup p{margin:0;font-size:13px;overflow-wrap:anywhere}

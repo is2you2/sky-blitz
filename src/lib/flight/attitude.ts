@@ -35,3 +35,64 @@ export function followAttitude(current:Quaternion,target:Attitude,dt:number) {
 	const step=Math.min(angle,attitudeRate*dt,angle*(1-Math.exp(-attitudeResponse*dt)));
 	current.slerp(goal,step/angle).normalize();
 }
+
+export const tiltSteering = {
+	deadzone: 3 * Math.PI / 180,
+	fullTurn: 30 * Math.PI / 180,
+	turnRate: 2.1
+};
+
+/** A face-up phone is a level aircraft, not the camera's downward-facing -90° frame. */
+export function aircraftSensorAttitude(pose: Quaternion): Quaternion {
+	return pose.clone().multiply(phoneToAircraft.clone().invert()).normalize();
+}
+
+/** Calibration retains heading only, so an already-diving aircraft is not the new zero pitch. */
+export function horizontalAttitude(value: Attitude): Attitude {
+	const q = new Quaternion().fromArray(value).normalize();
+	const length = Math.hypot(q.y,q.w);
+	if(length > 0.15)return [0,q.y/length,0,q.w/length];
+	const forward = new Vector3(0,0,-1).applyQuaternion(q);
+	const right = new Vector3(1,0,0).applyQuaternion(q);
+	const angle = Math.hypot(forward.x,forward.z)>0.15
+		? Math.atan2(-forward.x,-forward.z) : Math.atan2(-right.z,right.x);
+	return new Quaternion().setFromAxisAngle(new Vector3(0,1,0),angle).toArray() as Attitude;
+}
+
+export function createTiltSteering() {
+	const up = new Vector3(0,1,0);
+	const observedHeading = new Quaternion();
+	const neutralHeading = new Quaternion();
+	let heading = 0;
+	function observe(pose: Quaternion) {
+		const aircraft = aircraftSensorAttitude(pose);
+		const length = Math.hypot(aircraft.y,aircraft.w);
+		// Y-axis twist is undefined for an exactly inverted phone. Keep the last
+		// valid heading in that region instead of amplifying tiny sensor noise.
+		if(length > 0.15) observedHeading.set(0,aircraft.y/length,0,aircraft.w/length);
+		return aircraft;
+	}
+	return {
+		calibrate(pose: Quaternion) {
+			observe(pose);
+			neutralHeading.copy(observedHeading);
+			heading = 0;
+		},
+		alignFront(pose: Quaternion) {
+			observe(pose);
+			neutralHeading.copy(observedHeading);
+		},
+		update(pose: Quaternion, dt: number): Attitude {
+			const aircraft = observe(pose);
+			const deviation = neutralHeading.clone().invert().multiply(observedHeading);
+			const raw = 2 * Math.atan2(deviation.y,deviation.w);
+			const angle = Math.atan2(Math.sin(raw),Math.cos(raw));
+			const input = Math.sign(angle) * Math.min(1,Math.max(0,
+				(Math.abs(angle)-tiltSteering.deadzone)/(tiltSteering.fullTurn-tiltSteering.deadzone)));
+			heading += input * tiltSteering.turnRate * Math.max(0,Math.min(0.1,dt));
+			heading = Math.atan2(Math.sin(heading),Math.cos(heading));
+			const tilt = observedHeading.clone().invert().multiply(aircraft);
+			return new Quaternion().setFromAxisAngle(up,heading).multiply(tilt).normalize().toArray() as Attitude;
+		}
+	};
+}

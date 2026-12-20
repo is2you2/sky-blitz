@@ -1,4 +1,4 @@
-import { validAttitude, anchoredAttitude, type Attitude } from '../flight/attitude';
+import { validAttitude, anchoredAttitude, horizontalAttitude, type Attitude } from '../flight/attitude';
 import { mergeControls } from './controls';
 import type { WorldState, SoundEvent } from './state-protocol';
 import type { FlightControls } from '../flight/input';
@@ -244,7 +244,7 @@ export async function openSkyRoom(
 		const craft=slot===0?localAttitude():[...peers.values()].find(peer=>!peer.controller&&peer.slot===slot)?.output?.attitude();
 		if(!craft)return neutral;
 		if(!controller.anchor||controller.anchor.id!==craft.id||controller.calibration!==controls.calibration) {
-			controller.anchor=craft;controller.calibration=controls.calibration;
+			controller.anchor={id:craft.id,q:horizontalAttitude(craft.q)};controller.calibration=controls.calibration;
 		}
 		return {...controls,attitude:anchoredAttitude(controller.anchor.q,controls.attitude)};
 	}
