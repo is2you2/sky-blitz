@@ -26,8 +26,8 @@
 	let alignFront:()=>void=()=>{};
 	let frontAligned=$state(false);
 	let stopSensors:()=>void=()=>{};
-	const leftActions=[['missile','미사일'],['torpedo','어뢰'],['brake','감속']];
-	const rightActions=[['flare','플레어'],['accelerate','가속'],['switchUnit','기체 전환']];
+	const leftActions=[['flare','플레어'],['accelerate','가속'],['brake','감속']];
+	const rightActions=[['missile','미사일'],['torpedo','어뢰'],['switchUnit','기체 전환']];
 	function reset(){held=new Map();}
 	function button(event:PointerEvent,action:string){
 		if(event.type==='pointerdown'){
@@ -47,12 +47,13 @@
 		let statusUpdates=0,lastParentTimestamp=-Infinity,parentAngle=0;
 		let hasParentAngle=false;
 		const raw=[0,0,0];
+		const rawValid=[false,false,false];
 		unavailable=sensorAvailability()??'';
 		const orientation=()=>parentAngle+layout.rotation;
 		recenter=()=>{
-			if(!pose || performance.now()-lastSample>500){sensorMessage='센서 측정값을 기다리는 중입니다.';return;}
+			if(!pose || !hasSample || performance.now()-lastSample>500){sensorMessage='센서 측정값을 기다리는 중입니다.';return;}
 			hasReference=true;steering.calibrate(pose);calibration++;sensorReady=true;settingsOpen=false;reset();
-			sensorMessage='좌우 선회 중립을 설정했습니다. 화면을 위로 향하면 수평 비행합니다.';
+			sensorMessage='현재 휴대폰의 방향과 기울기를 중립으로 설정했습니다.';
 		};
 		alignFront=()=>{
 			if(!sensorEnabled||!sensorReady||!pose||performance.now()-lastSample>250)return;
@@ -79,12 +80,12 @@
 				if(hasParentAngle&&event.screenAngle!==parentAngle)screenChanged();
 				parentAngle=event.screenAngle;hasParentAngle=true;
 			}
-			values.forEach((value,index)=>{if(typeof value==='number'&&Number.isFinite(value))raw[index]=value;});
+			values.forEach((value,index)=>{if(typeof value==='number'&&Number.isFinite(value)){raw[index]=value;rawValid[index]=true;}});
 			pose=sensorAttitude(raw[0],raw[1],raw[2],orientation());
 			// The parent timestamp is only used for ordering, never compared to this frame's clock.
-			lastSample=performance.now();hasSample=true;
+			lastSample=performance.now();hasSample=rawValid[1]&&rawValid[2];
 			if(new URLSearchParams(location.search).has('profile'))console.debug('[Sky Blitz gyro]',{alpha:raw[0],beta:raw[1],gamma:raw[2],screen:orientation(),at:event.timestamp});
-			if(firstSample){firstSample=false;recenter();}
+			if(firstSample&&hasSample){firstSample=false;recenter();}
 		};
 		stopSensors=()=>{
 			sensorEnabled=false;sensorReady=false;hasSample=false;firstSample=false;pose=undefined;hasReference=false;reset();
@@ -96,14 +97,14 @@
 			if(reason){unavailable=reason;return;}
 			if(!bridge)return;
 			buttonsOnly=false;unavailable='';sensorEnabled=false;sensorReady=false;firstSample=true;pose=undefined;hasReference=false;hasSample=false;hasParentAngle=false;
-			raw.fill(0);reset();
+			raw.fill(0);rawValid.fill(false);reset();
 			try{
 				const previous=statusUpdates;
 				const response=await bridge.sensors.start({orientation:true});
 				if(!stopped&&previous===statusUpdates)applyStatus(response.status);
 			}catch(error){if(!stopped){sensorMessage=error instanceof Error?error.message:String(error);sensorEnabled=false;sensorReady=false;}}
 		};
-		const screenChanged=()=>{hasReference=false;pose=undefined;hasSample=false;sensorReady=false;firstSample=false;sensorMessage='화면 방향이 변경되었습니다. 중립 자세를 다시 설정하세요.';reset();};
+		const screenChanged=()=>{rawValid.fill(false);hasReference=false;pose=undefined;hasSample=false;sensorReady=false;firstSample=false;sensorMessage='화면 방향이 변경되었습니다. 중립 자세를 다시 설정하세요.';reset();};
 		const resize=()=>{
 			const bounds=viewport.getBoundingClientRect();
 			const previous=layout.rotation;
@@ -175,7 +176,7 @@
 			{/each}
 			<div class="rail">
 				<span class="nose" aria-label="기수 방향">▲</span>
-				<button class="utility front" aria-label="앞 재정렬" title="현재 휴대폰 방향을 선회 중립으로 설정" disabled={!sensorReady} onclick={()=>alignFront()}>{frontAligned ? '정렬됨' : '앞 재정렬'}</button>
+				<button class="utility front" aria-label="앞 재정렬" title="현재 휴대폰 방향과 기울기를 중립으로 설정" disabled={!sensorReady} onclick={()=>alignFront()}>{frontAligned ? '정렬됨' : '앞 재정렬'}</button>
 				<button class="utility" aria-label="컨트롤러 설정" onclick={()=>{reset();settingsOpen=true;}}>⚙</button>
 				<button class="utility" aria-label="전체 화면" onclick={()=>fullscreen()}>⛶</button>
 				<span class="ready-light" aria-label="자세 조종 중"></span>

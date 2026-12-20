@@ -15,11 +15,11 @@ const level = q => {
 	assert.ok(new Vector3(0,1,0).applyQuaternion(new Quaternion().fromArray(q)).y>0.999999);
 };
 
-test('face-up is level for every screen angle and compass heading, even after tilted calibration',()=>{
+test('a comfortable tilted grip and face-up grip can each define level flight in every screen orientation',()=>{
 	for(const screen of [0,90,180,270])for(const alpha of [0,85,179,359]){
 		const steering=createTiltSteering();
 		steering.calibrate(sensorAttitude(alpha,35,15,screen));
-		level(steering.update(sensorAttitude(alpha,0,0,screen),1/60));
+		close(steering.update(sensorAttitude(alpha,35,15,screen),1/60),[0,0,0,1]);
 		steering.calibrate(sensorAttitude(alpha,0,0,screen));
 		close(steering.update(sensorAttitude(alpha,0,0,screen),1/60),[0,0,0,1]);
 	}
@@ -88,7 +88,7 @@ test('host calibration discards a diving reference pitch and follows level with 
 });
 
 
-test('front alignment changes only the phone neutral offset and preserves accumulated heading and tilt',()=>{
+test('front alignment preserves accumulated heading while making the current tilt level',()=>{
 	const steering=createTiltSteering();steering.calibrate(sensorAttitude(0,0,0,90));
 	let turned;
 	for(let i=0;i<144;i++)turned=steering.update(sensorAttitude(20,0,0,90),1/60);
@@ -97,9 +97,23 @@ test('front alignment changes only the phone neutral offset and preserves accumu
 	const repositioned=sensorAttitude(45,0,0,90);
 	steering.alignFront(repositioned);
 	for(let i=0;i<300;i++)close(steering.update(repositioned,1/60),turned);
-	// Tilting still affects pitch/roll, and aligning at that tilt must preserve it.
+	// A new grip becomes level while the accumulated turn remains unchanged.
 	const tilted=sensorAttitude(45,25,15,90);
-	const before=steering.update(tilted,0);
+	const before=steering.update(tilted,0);assert.ok(Math.abs(forward(before).y)>0.01);
 	steering.alignFront(tilted);
-	for(let i=0;i<120;i++)close(steering.update(tilted,1/60),before);
+	for(let i=0;i<120;i++)close(steering.update(tilted,1/60),turned);
+});
+
+
+test('a 30-degree pitch grip stays level and pitch deviations still steer up and down after alignment',()=>{
+	for(const [screen,beta,gamma,pitchAxis] of [[0,30,0,'beta'],[90,0,-30,'gamma'],[270,0,30,'gamma']]){
+		const pose=(offset=0)=>sensorAttitude(0,pitchAxis==='beta'?beta+offset:beta,pitchAxis==='gamma'?gamma+(screen===90?-offset:offset):gamma,screen);
+		const steering=createTiltSteering();steering.calibrate(sensorAttitude(0,0,0,screen));
+		assert.ok(forward(steering.update(pose(),0)).y>0.4);
+		steering.alignFront(pose());
+		for(let i=0;i<300;i++)close(steering.update(pose(),1/60),[0,0,0,1]);
+		assert.ok(forward(steering.update(pose(10),0)).y>0.1);
+		assert.ok(forward(steering.update(pose(-10),0)).y<-.1);
+		close(steering.update(pose(),0),[0,0,0,1]);
+	}
 });

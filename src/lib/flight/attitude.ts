@@ -63,6 +63,7 @@ export function createTiltSteering() {
 	const up = new Vector3(0,1,0);
 	const observedHeading = new Quaternion();
 	const neutralHeading = new Quaternion();
+	const neutralTilt = new Quaternion();
 	let heading = 0;
 	function observe(pose: Quaternion) {
 		const aircraft = aircraftSensorAttitude(pose);
@@ -72,15 +73,18 @@ export function createTiltSteering() {
 		if(length > 0.15) observedHeading.set(0,aircraft.y/length,0,aircraft.w/length);
 		return aircraft;
 	}
+	function align(pose: Quaternion) {
+		const aircraft = observe(pose);
+		neutralHeading.copy(observedHeading);
+		neutralTilt.copy(observedHeading).invert().multiply(aircraft).normalize();
+	}
 	return {
 		calibrate(pose: Quaternion) {
-			observe(pose);
-			neutralHeading.copy(observedHeading);
+			align(pose);
 			heading = 0;
 		},
 		alignFront(pose: Quaternion) {
-			observe(pose);
-			neutralHeading.copy(observedHeading);
+			align(pose);
 		},
 		update(pose: Quaternion, dt: number): Attitude {
 			const aircraft = observe(pose);
@@ -91,7 +95,7 @@ export function createTiltSteering() {
 				(Math.abs(angle)-tiltSteering.deadzone)/(tiltSteering.fullTurn-tiltSteering.deadzone)));
 			heading += input * tiltSteering.turnRate * Math.max(0,Math.min(0.1,dt));
 			heading = Math.atan2(Math.sin(heading),Math.cos(heading));
-			const tilt = observedHeading.clone().invert().multiply(aircraft);
+			const tilt = neutralTilt.clone().invert().multiply(observedHeading.clone().invert().multiply(aircraft));
 			return new Quaternion().setFromAxisAngle(up,heading).multiply(tilt).normalize().toArray() as Attitude;
 		}
 	};
