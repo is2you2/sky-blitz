@@ -503,6 +503,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	}
 
 	let externalControls: (() => FlightControls) | undefined;
+	let touchControls: (() => FlightControls) | undefined;
 	let remoteMenu: (() => void) | undefined;
 	const input = bindFlightInput(remote ? () => remoteMenu?.() : restart);
 
@@ -1838,7 +1839,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		const dt = lastFrame ? Math.min((now - lastFrame) / 1000, 0.1) : tick;
 		lastFrame = now;
 		accumulator += dt;
-		const controls = externalControls ? mergeControls(input.read(),externalControls()) : input.read();
+		const localControls = touchControls ? mergeControls(input.read(),touchControls()) : input.read();
+		const controls = externalControls ? mergeControls(localControls,externalControls()) : localControls;
 		if (remote) {
 			accumulator = 0;
 			stepReplica(dt);
@@ -1920,6 +1922,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	return { startEncounter, restart, joinPilot, receiveWorld, playRemoteSound,
 		remoteTargetId: () => localTargetId,
 		localAttitude: () => ({id:local.craft.object.id,q:local.craft.object.quaternion.toArray() as import('./attitude').Attitude}),
+		setTouchControls(read: () => FlightControls) { touchControls=read; },
 		setControllerInput(read: () => FlightControls) { externalControls=read; },
 		setRemoteMenu(open: () => void) { remoteMenu = open; },
 		setPredictionControls(read: () => FlightControls) { predictionControls = read; },

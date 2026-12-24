@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
 	import { asset } from '$app/paths';
+	import VirtualGamepad from '#lib/flight/VirtualGamepad.svelte';
+	import { neutral } from '#lib/remote/session.ts';
 	import ControlGuide from '#lib/flight/ControlGuide.svelte';
 	import { startTraining, type FlightStatus } from '#lib/flight/training.ts';
 
@@ -20,6 +22,8 @@
 	let roomMessage = $state('');
 	let mounted = false;
 	const inputOverlays = new Set<string>();
+	let overlayOpen = $state(false);
+	let touchInput = neutral;
 	let emberSession: ReturnType<typeof prepareEmberModule> | undefined;
 	let closing = $state(false);
 	let emberInputReady = false;
@@ -41,6 +45,7 @@
 			}, () => {
 				error = '기체 모델을 불러오지 못했습니다.';
 			});
+			training.setTouchControls(() => touchInput);
 			if (embedded) training.suspendInput(true);
 		} catch {
 			error = '3D 화면을 시작하지 못했습니다. 브라우저에서 WebGL 2 지원을 확인해 주세요.';
@@ -58,6 +63,7 @@
 			if (event.type === 'input-settings' || event.type === 'chat-focus') {
 				if (event.open) inputOverlays.add(event.type);
 				else inputOverlays.delete(event.type);
+				overlayOpen = inputOverlays.size > 0;
 				training?.suspendInput(!emberInputReady || inputOverlays.size > 0);
 				if (event.type === 'input-settings' && !event.open && inputOverlays.size === 0) {
 					canvas?.focus({ preventScroll: true });
@@ -224,6 +230,7 @@
 	{:else if error || !status}
 		<div class="notice pixel-panel" role="status">{error || '훈련 장비 준비 중'}</div>
 	{:else}
+		<VirtualGamepad enabled={!overlayOpen} onchange={value => { touchInput=value; }} />
 		{#if status.text.altitude}<output class="altitude">{status.text.altitude}</output>{/if}
 		{#if status.text.hit}<output class="hit-confirmation pixel-panel">{status.text.hit}</output>{/if}
 		{#if status.text.warning}<div class="warning" role="status">{status.text.warning}</div>{/if}

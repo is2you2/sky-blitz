@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import VirtualGamepad from '../flight/VirtualGamepad.svelte';
 	import { asset } from '$app/paths';
 	import { startTraining, type FlightStatus } from '../flight/training';
 	import { joinStateRoom, neutral } from './session';
@@ -24,23 +25,8 @@
 	let chatOpen = $state(false);
 	let failure = $state(false);
 	let soundEnabled = $state(false);
-	let left = $state({x:0,y:0});
-	let buttons = $state(new Set<string>());
-	const actions = [['missile','미사일'],['torpedo','어뢰'],['flare','플레어'],['switchUnit','기체 전환']];
-	function reset() { left={x:0,y:0}; buttons=new Set(); }
-	function button(event: PointerEvent, action: string) {
-		const down = event.type === 'pointerdown';
-		if (down) (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-		buttons = new Set(down ? [...buttons,action] : [...buttons].filter(value=>value!==action));
-	}
-	function stick(event: PointerEvent) {
-		const element = event.currentTarget as HTMLElement;
-		if(event.type==='pointerdown') element.setPointerCapture(event.pointerId);
-		if(event.type!=='pointerdown' && event.type!=='pointermove') {left={x:0,y:0};return;}
-		if(event.type==='pointermove' && !event.buttons) return;
-		const bounds=element.getBoundingClientRect();
-		left={x:Math.max(-1,Math.min(1,(event.clientX-bounds.left)/bounds.width*2-1)),y:Math.max(-1,Math.min(1,(event.clientY-bounds.top)/bounds.height*2-1))};
-	}
+	let touchInput = neutral;
+	function reset() { touchInput = neutral; }
 	function controllerMenu(): ControllerMenu {
 		if(pairingOpen)return {view:'controller',actions:[{id:'back',label:'메인 메뉴로'}]};
 		if(status?.state==='ready'||status?.state==='returning')return {view:'main',actions:[
@@ -67,11 +53,8 @@
 		game.suspendInput(true);
 		const readControls = (includePaired = true)=>{
 			if(settingsOpen || chatOpen || !connected || document.activeElement?.tagName==='INPUT')return neutral;
-			const input=mergeControls(game?.readControls()??neutral,includePaired && performance.now()-pairedAt<500?pairedInput:neutral);
-			return {...input,targetId:game?.remoteTargetId() ?? 0,pitch:-left.y||input.pitch,yaw:-left.x||input.yaw,
-				throttle:Number(buttons.has('accelerate'))-Number(buttons.has('brake'))||input.throttle,
-				missile:buttons.has('missile')||input.missile,torpedo:buttons.has('torpedo')||input.torpedo,
-				flare:buttons.has('flare')||input.flare,switchUnit:buttons.has('switchUnit')||input.switchUnit};
+			const input=mergeControls(mergeControls(game?.readControls()??neutral,touchInput),includePaired && performance.now()-pairedAt<500?pairedInput:neutral);
+			return {...input,targetId:game?.remoteTargetId() ?? 0};
 		};
 		game.setPredictionControls(readControls);
 		game.setRemoteMenu(()=>{void bridge?.input.open().catch(()=>{message='입력 설정을 열지 못했습니다.';});});
@@ -143,16 +126,8 @@
 		{#if status?.text.message}<p class="notice pixel-panel" role="status">{status.text.message}</p>{/if}
 		{#if status?.text.warning}<p class="warning pixel-panel" role="status">{status.text.warning}</p>{/if}
 		{#if status?.text.hit}<p class="hit pixel-panel">{status.text.hit}</p>{/if}
-		<div class="touch">
-			<div class="stick" role="group" aria-label="방향 스틱" onpointerdown={stick} onpointermove={stick} onpointerup={stick} onpointercancel={stick} onlostpointercapture={stick}>방향</div>
-			<div class="actions">
-				{#each [...actions,['accelerate','가속'],['brake','감속']] as [id,label]}
-					<button class="pixel-button" onpointerdown={e=>button(e,id)} onpointerup={e=>button(e,id)} onpointercancel={e=>button(e,id)} onlostpointercapture={e=>button(e,id)}>{label}</button>
-				{/each}
-			</div>
-		</div>
-
 	{/if}
+	<VirtualGamepad enabled={connected && !settingsOpen && !chatOpen && !pairingOpen} onchange={value => { touchInput=value; }} />
 </main>
 
 <style>
@@ -160,11 +135,7 @@
 	.notice,.warning,.hit,.connection{position:absolute;inset-inline:0;margin-inline:auto;width:max-content;max-width:85%;padding:12px}
 	.notice{top:35%}.warning{top:18%;color:#ff9a75}.hit{top:65%;color:var(--ui-teal)}.connection{top:8%}
 	.altitude{position:absolute;right:12px;top:56px;background:var(--ui-panel);padding:6px}
-	.touch{display:none;position:absolute;bottom:72px;left:12px;right:12px;justify-content:space-between;align-items:end;pointer-events:none}
-	.stick{width:100px;height:100px;display:grid;place-items:center;background:#112b36bb;border:2px solid var(--ui-teal);touch-action:none;pointer-events:auto}
-	.actions{display:flex;flex-wrap:wrap;gap:6px;max-width:220px}.actions button{pointer-events:auto;touch-action:none}
 	.pair{position:absolute;top:8px;left:50%;transform:translateX(-50%);z-index:2}
 	.pair-panel{position:absolute;top:52px;left:50%;transform:translateX(-50%);z-index:3;padding:12px;max-height:80dvh;overflow:auto}
 	.sound{position:absolute;right:64px;bottom:12px}
-	@media(pointer:coarse){.touch{display:flex}}
 </style>

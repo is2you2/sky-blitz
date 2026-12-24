@@ -7,7 +7,8 @@ Use this file to build a web application that runs in Ember's Module tab. Use pa
 Ask what the user wants participants to see and control if it is unclear. Explain the result in the user's language. Deliver runnable files, the folder structure, deployment steps, and a two-device test. Preserve existing single-player behavior when integrating an existing project.
 
 - For an ordinary embedded website, provide an embeddable URL. No SDK is required.
-- In Ember, use its keyboard and gamepad mappings for both solo and shared play. Subscribe before `describe`, use a stable game ID, read `api.input.get()` and apply every `input-configuration` update. Use `api.input.open()` for the game's controls button. Never hard-code physical keys or pad indices, run a second mapping UI, or process the same action with a standalone handler. Keep standalone controls for standalone launches.
+- Ember-managed input is optional. The game selects its input provider independently of Ember networking. Keep the game's own keyboard, gamepad and touch controls available during discovery and whenever Ember input is unavailable or not selected. An iframe can belong to any website. Test a real SDK handshake and input capability before enabling Ember mappings. Never disable input solely because `window.parent !== window` or because the game is disconnected from Ember. Use one mapping provider per physical input source to avoid duplicate actions. This choice does not replace the game-owned on-screen touch controls.
+- **Keep mobile on-screen controls game-owned.** A display virtual D-pad, joystick or touch button dispatches logical game actions directly inside the module. It never goes through Ember key mappings, keyboard-code translation or a second Ember-specific virtual pad. Ember mappings cover physical keyboards and physical gamepads, including those attached to a mobile device. Mobile touch controls may coexist with those mappings. Do not set `inputSettings:false` merely because the game offers touch controls.
 - Give every declared action a short, player-facing `descriptor.controls[].label`. Follow **Writing input settings labels** below.
 - Default to participant-side local rendering for new multiplayer games, including 3D games. The host maintains authoritative state and each participant loads the game page and renders locally. Create invitations with `open-local`, connect guests with `join`, and implement WebRTC data channels for inputs, snapshots and game events. Use interpolation and input prediction where appropriate. Ember provides signaling, invitations, chat and input settings.
 - Propose screen-streaming Remote Play when the user explicitly requests it, when only the host can run the program or assets, or when adapting a host-only emulator or application whose state cannot reasonably be synchronized. Explain host render/encode load, participant bandwidth and video quality before choosing it. Low participant hardware capacity can justify streaming after discussing those tradeoffs. Use `open` and the built-in receiver for this mode.
@@ -45,7 +46,7 @@ console.log(launch.href);
 
 ## SDK methods
 
-`import { connectEmberModule } from "./remote-play-sdk.js"`. Call `await connectEmberModule(timeoutMs = 8000)` once per loaded module page. It establishes a dedicated MessagePort with the parent. A standalone tab has no parent bridge. Show local play or an instruction to launch from Ember there.
+`import { connectEmberModule } from "./remote-play-sdk.js"`. Call `await connectEmberModule(timeoutMs = 8000)` once per loaded module page. It establishes a dedicated MessagePort with the parent. A standalone tab has no parent bridge. Keep the game’s own controls active there. In an iframe, attempt the SDK handshake without blocking local play. A timeout or rejection means Ember integration is unavailable in that context.
 
 | Call | Result and purpose |
 | --- | --- |
@@ -86,8 +87,8 @@ type RemoteDescriptor = {
   id: string;                       // stable nonempty app ID for saved bindings
   title: string;
   controls: {id: string; label: string; binding?: string}[]; // at most 32
-  layout?: "buttons" | "classic" | "dual-stick";
-  inputSettings?: boolean;
+  layout?: "buttons" | "classic" | "dual-stick"; // streaming receiver pad only; not module touch UI
+  inputSettings?: boolean;          // Ember physical keyboard/gamepad mappings
   inputDefaults?: {keys?: Record<string,string>; pads?: Record<string,number>; axes?: Record<string,number>};
   chat?: boolean;
   display?: {
@@ -386,6 +387,40 @@ Call `api.input.get()` to discover all supported IDs, including controls the gam
 
 Declare only supported control IDs. Buttons are `up down left right a b x y l1 r1 l2 r2 start select l3 r3`. Axes are `leftX leftY rightX rightY`. Optional `binding` overrides the button string sent by guests. For example, `{id:"a",label:"Jump",binding:"jump"}` emits button `jump` while the local key map still uses `a`.
 
+### Physical devices and on-screen touch controls
+
+Treat physical bindings and the game's display controls as separate input sources:
+
+| Input source | Owner and dispatch path |
+| --- | --- |
+| Physical keyboard or physical gamepad with Ember mappings selected and available | Read the latest Ember `config.keys`, `config.pads` and `config.axes`, then dispatch logical game actions. Use this path on PC and for physical devices attached to mobile. |
+| Mobile on-screen D-pad, virtual joystick or touch button in the module | The module owns the layout, required buttons, hit testing and pointer/touch handling. Dispatch logical game actions directly, independently of Ember mappings. |
+| Optional remapping/customization of the game's display controls | Implement and persist it entirely in the module. `api.input.open()` configures physical bindings, not the game's virtual pad. |
+
+For example, touching the game's **Jump** button dispatches the game's jump action directly. It must not synthesize `KeyZ`, look up `config.keys.a`, send the touch back to Ember for remapping, or create a separate “Ember mode” virtual pad. Use the same game-owned touch UI when standalone, embedded in Ember, embedded elsewhere, hosting or participating through local rendering. Networked actions still travel through the game's normal multiplayer data channel; bypassing Ember **input mapping** does not bypass Ember signaling or room membership.
+
+Physical Ember bindings and direct touch actions feed the same game action layer. Deduplicate each input event and track held state per source when necessary so releasing a touch does not cancel a physical key still being held. Release touch actions on pointer cancellation, lost capture, blur and chat/settings focus. Do not hide the game's mobile controls just because the Ember bridge is connected.
+
+The built-in **screen-streaming receiver** is a separate case: it receives a video rather than running the participant's game page, and may provide Ember's receiver-side virtual pad. That receiver facility is not an instruction to add an Ember-specific virtual pad to a module or local-rendering participant page.
+
+### Selecting the input provider
+
+The game owns the choice between its built-in physical bindings and Ember-managed physical mappings. Its on-screen touch controls remain a separate, game-owned path. Choose from the game's supported actions, available devices and the player's preference. Server connectivity, being embedded and input-provider selection are separate states.
+
+1. Start with working built-in input, including the game's mobile controls where supported.
+2. Attempt `connectEmberModule()` when embedded. A resolved handshake identifies an Ember bridge. Catch rejection or timeout and keep the current input working.
+3. Select Ember input only when the game supports that mapping and the player or game configuration chooses it. Subscribe before `describe`, use a stable descriptor ID, set `inputSettings:true`, and check `features.inputSettings` plus a successful `input.get()` before switching.
+4. Switch providers by releasing held local actions and disabling the previous physical-mapping provider's action dispatch. Keep the game-owned touch path available. If discovery fails, retain the built-in provider. If an active Ember provider becomes unavailable, release its held actions and restore built-in input.
+5. When all physical bindings are game-managed, publish `inputSettings:false` and route the game's settings button to its own settings. Continue using Ember networking, local rendering, sensors or chat as supported. Handle `chat-focus` even with built-in input so typing does not trigger gameplay.
+
+`window.parent !== window` only detects embedding. Do not use it, a referrer, an Ember URL parameter or server online status as proof that Ember controls are available. The game must also remain playable inside an unrelated iframe. Browser restrictions on gamepads or sensors should lead to supported keyboard/touch controls.
+
+### Games that manage their own input
+
+Set `descriptor.inputSettings = false` in both `describe` and room creation when the game opts out of Ember physical keyboard/gamepad mappings, including games with more actions than Ember supports. Providing a mobile virtual pad alone does not opt out: keep `inputSettings:true` and the physical control descriptors when physical devices should still use Ember bindings. You may declare `controls: []`. Ember hides its input-settings buttons, emits no `input-configuration`, and rejects `input.get()` and `input.open()` while this mode is active. The game implements key configuration, persistence, input handling and touch controls. Chat focus events remain available for releasing held game input.
+
+For local rendering, send the same setting in the host room descriptor so participants inherit it when calling `join`. For screen-streaming receivers this setting disables Ember's virtual pad and mapped key forwarding. Provide a suitable participant input path if selecting screen streaming for such a game. The receiver's general menu remains available for leaving, fullscreen and connection actions.
+
 ### Game-specific default mappings
 
 Set optional `descriptor.inputDefaults` before `describe` or room creation. Supply only the actions to override. Keyboard values use `KeyboardEvent.code`, gamepad buttons use zero-based indices 0–31, and axes use indices 0–15.
@@ -412,7 +447,7 @@ Mappings are applied in this order: Ember defaults, game defaults, saved user se
 
 ### Writing input settings labels
 
-Use **Controls** for the in-game button and **Customize your keyboard and gamepad buttons.** for its hint. Call `api.input.open()` when clicked.
+When Ember input is selected, use **Controls** for the in-game button and **Customize your keyboard and gamepad buttons.** for its hint. Call `api.input.open()` when clicked.
 
 Ember uses `descriptor.title` as the settings heading. Each row shows the uppercase control ID and its `label` alongside the current key and pad assignment. For example, `{id:"a", label:"Jump"}` appears as **A · Jump**. Name the action so the label stays correct after remapping.
 
@@ -427,12 +462,12 @@ Ember uses `descriptor.title` as the settings heading. Each row shows the upperc
 | `start` | Pause | START · Pause |
 
 - For a button shared between gameplay and menus, list both roles in that order, as in `Attack / Confirm`. For timing-dependent actions, use `Fire / Charge` and explain **Tap to fire. Hold to charge.** in the game help.
-- Guests may see the same text on touch buttons. Keep labels short. Avoid repeating IDs, physical keys or internal names such as `Button A`, `Press KeyZ to jump` or `player_jump`. Supply localized strings from the game. Ember displays them as supplied.
+- Screen-streaming guests may see the same text on the built-in receiver’s touch buttons. This does not define the module’s own mobile pad. Keep labels short. Avoid repeating IDs, physical keys or internal names such as `Button A`, `Press KeyZ to jump` or `player_jump`. Supply localized strings from the game. Ember displays them as supplied.
 - Declare each used ID once. Undeclared controls appear disabled in settings. Use IDs and optional `binding` values for input logic. Keep `label` for display.
 
 ### Applying the current input configuration
 
-The game chooses actions such as jump and pause. Ember chooses the physical inputs. For example, use `event.code === config.keys.a`, `pad.buttons[config.pads.a]?.pressed` and `pad.axes[config.axes.leftX]`. Use `input.axes` for supported axis IDs and `input.config.axes` for physical indices. Gamepad indices are zero-based. Ignore unavailable devices and handle denied Gamepad API access. These calls work offline via the module bridge. They open settings on the host only. Guests change mappings in their own receiver. Process guest logical actions directly without remapping them through the host keyboard.
+The game chooses actions such as jump and pause. When Ember physical mappings are selected, Ember supplies their physical bindings. The game-owned mobile virtual pad calls those actions directly without consulting these bindings. For example, use `event.code === config.keys.a`, `pad.buttons[config.pads.a]?.pressed` and `pad.axes[config.axes.leftX]`. Use `input.axes` for supported axis IDs and `input.config.axes` for physical indices. Gamepad indices are zero-based. Ignore unavailable devices and handle denied Gamepad API access. These calls work offline via the module bridge. They open settings on the host only. Guests change mappings in their own receiver. Process guest logical actions directly without remapping them through the host keyboard.
 
 For host bindings set `inputSettings:true`. Subscribe before describe. Map control IDs to KeyboardEvent.code via config.keys, gamepad buttons via config.pads and axes via config.axes. A padIndex of -1 accepts all pads. Ember saves mappings per descriptor ID. The game applies them to local actions. Release input on blur, visibility changes, settings and chat focus. Leave remote players active. Respect handled keyboard events.
 
@@ -506,10 +541,11 @@ The optional module query `emberIsolation=credentialless` uses ephemeral storage
 
 ## Verification and troubleshooting
 
-- Test offline controls before opening a room. A standalone tab should still explain how to launch the module. If the bridge times out, check iframe embedding, asset paths and compatible SDK versions.
+- Test offline controls before opening a room. Verify built-in controls in a standalone tab and inside an unrelated iframe. Verify both providers inside Ember, including a failed handshake and a disconnected server. If the bridge times out, check iframe embedding, asset paths and compatible SDK versions.
 - Test invite creation, late join and simultaneous guests. If discovery fails, verify the selected server's version endpoint from the parent browser. Avoid guessing a server from the module origin.
 - If guests join but see no video, inspect offer and answer order, generation, ICE state, outgoing video frames and the guest's first decoded frame. Confirm a lobby is being painted and the input channel is open before waiting for viewer-ready.
 - Test a held input during chat, tab changes, departure and reconnect. Verify that all controls release, the room can close and reopen, and no duplicate notices appear.
+- Test the same mobile virtual pad standalone, inside Ember and in a local-rendering guest. Changing an Ember keyboard/gamepad mapping must not change its touch actions, labels or layout. Confirm that no extra Ember-specific virtual pad appears, and that a mobile-connected physical gamepad still uses the selected physical bindings.
 - Test portrait and landscape on real devices. If audio is silent, check the audio sender, the host AudioContext and the guest's entry gesture.
 
 For Ember maintainers, the canonical SDK source is `src/lib/services/remote-play-sdk.ts`. The bridge lives in `src/lib/services/remote-play-bridge.ts`, the receiver in `src/lib/services/remote-receiver.ts`, and the room service in `server/remote-play.ts`. Run `npm run build:remote-play` to generate the SDK, compile the server and copy the client into `server/build`. Run `node index.js` from the server directory. Rebuild packaged executables separately. Run `npm run test:remote-play` for the protocol tests.
