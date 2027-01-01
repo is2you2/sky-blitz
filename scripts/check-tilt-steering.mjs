@@ -141,3 +141,12 @@ test('controller menus accept known commands and reject malformed or duplicate c
 	assert.equal(readControllerMenu({view:'main',actions:[{id:'back',label:'back'},{id:'back',label:'duplicate'}]}),undefined);
 	assert.equal(readControllerMenu({view:'unknown',actions:[]}),undefined);
 });
+
+test('sensor eligibility uses parent capabilities and lets older Ember report availability',async()=>{
+	const source=ts.transpileModule(readFileSync(new URL('../src/lib/remote/sensor-context.ts',import.meta.url),'utf8'),{compilerOptions:{module:ts.ModuleKind.ESNext}}).outputText;
+	const {sensorAvailability}=await import('data:text/javascript,'+encodeURIComponent(source));
+	assert.equal(sensorAvailability(),undefined);
+	assert.equal(sensorAvailability({parentSecureContext:true,sensors:{orientation:true}}),undefined);
+	assert.equal(typeof sensorAvailability({parentSecureContext:false,sensors:{orientation:true}}),'string');
+	assert.equal(typeof sensorAvailability({parentSecureContext:true,sensors:{orientation:false}}),'string');
+});

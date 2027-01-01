@@ -1,8 +1,14 @@
 <script lang="ts">
-	import QRCode from 'qrcode-svg';
 
-	let { title, url }: { title: string; url: string } = $props();
-	const qr = $derived(new QRCode({ content: url, padding: 3, width: 180, height: 180, ecl: 'M' }).svg());
+
+	let { title, url, generateQr }: { title: string; url: string; generateQr?: (content: string) => Promise<string> } = $props();
+	let qr = $state('');
+	$effect(() => {
+		const content=url, generate=generateQr;
+		let active=true; qr='';
+		if(generate) void generate(content).then(svg=>{if(active)qr='data:image/svg+xml,'+encodeURIComponent(svg);},()=>{});
+		return()=>{active=false;};
+	});
 	let result = $state<{ url: string; copied: boolean }>();
 
 	async function copyLink(event: MouseEvent) {
@@ -37,7 +43,7 @@
 <div class="invite">
 	<strong>{title}</strong>
 	<button type="button" class="qr-copy" aria-label={title + ' 초대 링크 복사'} onclick={copyLink}>
-		<img src={'data:image/svg+xml,' + encodeURIComponent(qr)} alt="" width="180" height="180" />
+		{#if qr}<img src={qr} alt="" width="180" height="180" />{/if}
 		<span>링크 복사</span>
 	</button>
 	{#if result?.url === url}

@@ -1,6 +1,8 @@
 import type { FlightBindings } from '../flight/input';
 import { connectEmberModule as connect } from './remote-play-sdk.js';
 
+export type ParentCapabilities = { parentSecureContext: boolean; sensors: {orientation: boolean; motion: boolean}; screenWakeLock: boolean; vibration: boolean; notifications: boolean; fullscreen: boolean };
+
 export type SensorStatus = 'prompt' | 'granted' | 'denied' | 'unsupported' | 'stopped';
 
 export type ModuleEvent = {
@@ -37,7 +39,11 @@ export type RemoteDescriptor = {
 };
 
 type EmberModule = {
-	sensors: { start(options?: { orientation: boolean }): Promise<{status:SensorStatus}>; stop(): Promise<unknown> };
+	capabilities(): Promise<ParentCapabilities>;
+	qr: { svg(content: string, options?: {size?: number; padding?: number; ecl?: 'L'|'M'|'Q'|'H'}): Promise<string> };
+	vibrate(pattern: number | number[]): Promise<boolean>;
+	screen: { keepAwake(enabled: boolean): Promise<{enabled: boolean; supported: boolean}> };
+	sensors: { start(options?: { orientation?: boolean; motion?: boolean }): Promise<{status:SensorStatus}>; stop(): Promise<unknown> };
 	chat: { open(): Promise<unknown>; publish(message: {from: number; text: string; timestamp: string; name?: string}): Promise<unknown> };
 	input: {
 		get(): Promise<{ buttons: string[]; axes: string[]; config: FlightBindings }>;

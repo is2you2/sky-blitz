@@ -102,7 +102,7 @@ export function bindFlightInput(restart: () => void) {
 			};
 		},
 		reset: clear,
-		configure(value: FlightBindings) { clear(); configuration = value; },
+		configure(value?: FlightBindings) { clear(); configuration = value; },
 		suspend(value: boolean) { clear(); suspended = value; },
 		dispose() {
 			window.removeEventListener('keydown', keyDown);

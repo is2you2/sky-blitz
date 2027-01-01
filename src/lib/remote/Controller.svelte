@@ -4,7 +4,7 @@
 	import { createTiltSteering, sensorAttitude, steeringSensitivity } from '../flight/attitude';
 	import { sensorAvailability } from './sensor-context';
 	import { bindFlightInput } from '../flight/input';
-	import { connectEmberModule, type ModuleEvent, type SensorStatus } from './ember-sdk';
+	import { connectEmberModule, type ModuleEvent, type SensorStatus, type ParentCapabilities } from './ember-sdk';
 	import { joinStateRoom, neutral } from './session';
 	import { mergeControls } from './controls';
 	import type { ControllerMenu, ControllerCommand } from './controller-menu';
@@ -19,11 +19,11 @@
 	const layout=$derived(controllerLayout(viewportSize.width,viewportSize.height));
 	let settingsOpen=$state(false);
 	let buttonsOnly=$state(false);
-	let fullscreen:()=>void=()=>{};
 	let connected=$state(false), message=$state('PC 컨트롤러에 연결하는 중');
 	let blocked=$state(false);
 	let held=$state(new Map<number,string>());
 	let unavailable=$state('');
+	let capabilities: ParentCapabilities | undefined;
 	let sensorMessage=$state('휴대폰을 가로로 잡고 센서를 시작하세요.');
 	let sensorReady=$state(false),sensorEnabled=$state(false),hasSample=$state(false);
 	const panelOpen=$derived(settingsOpen||!connected||(!sensorReady&&!buttonsOnly));
@@ -55,7 +55,7 @@
 		let hasParentAngle=false;
 		const raw=[0,0,0];
 		const rawValid=[false,false,false];
-		unavailable=sensorAvailability()??'';
+		unavailable=sensorAvailability(capabilities)??'';
 		const orientation=()=>parentAngle+layout.rotation;
 		recenter=()=>{
 			if(!pose || !hasSample || performance.now()-lastSample>500){sensorMessage='센서 측정값을 기다리는 중입니다.';return;}
@@ -100,7 +100,7 @@
 			void bridge?.sensors.stop().catch(()=>{});
 		};
 		startSensors=async()=>{
-			const reason=sensorAvailability();
+			const reason=sensorAvailability(capabilities);
 			if(reason){unavailable=reason;return;}
 			if(!bridge)return;
 			buttonsOnly=false;unavailable='';sensorEnabled=false;sensorReady=false;firstSample=true;pose=undefined;hasReference=false;hasSample=false;hasParentAngle=false;
@@ -125,7 +125,6 @@
 		let detach:(()=>void)|undefined;
 		const overlays=new Set<string>();
 		const keyboard=bindFlightInput(()=>{void bridge?.input.open().catch(()=>{});});
-		keyboard.suspend(true);
 		void(async()=>{
 			if(parent===window)throw Error('PC에서 표시한 Ember 컨트롤러 QR로 접속해 주세요.');
 			const token=new URLSearchParams(location.search).get('pair');
@@ -133,8 +132,9 @@
 			const api=await connectEmberModule();
 			if(stopped){api.dispose();return;}
 			bridge=api;
+			try { capabilities=await api.capabilities(); } catch { /* Older Ember: let the sensor request report availability. */ }
+			if(stopped)return;
 			command=action=>{reset();if(action==='controls')void api.input.open().catch(()=>{});else connection?.command(action);};
-			fullscreen=()=>{void api.request('view:enter-fullscreen').catch(()=>{});};
 			detach=api.onEvent(event=>{
 				if(event.type==='sensor-status'&&event.status){statusUpdates++;applyStatus(event.status);}
 				if(event.type==='sensor-orientation')sample(event);
@@ -162,9 +162,8 @@
 			});
 			if(stopped){joined.close();return;}
 			connection=joined;
-			const {config}=await api.input.get();
-			if(stopped)return;
-			keyboard.configure(config);keyboard.suspend(overlays.size>0);
+			try { const {config}=await api.input.get();if(stopped)return;keyboard.configure(config); } catch { keyboard.configure(); }
+			if(stopped)return;keyboard.suspend(overlays.size>0);
 			await startSensors();
 		})().catch(error=>{if(!stopped){message=String(error);connected=false;connection?.close();}});
 		const hidden=()=>{if(document.hidden)stopSensors();};
@@ -193,7 +192,6 @@
 				<span class="nose" aria-label="기수 방향">▲</span>
 				<button class="utility front" aria-label="앞 재정렬" title="현재 휴대폰 방향과 기울기를 중립으로 설정" disabled={!sensorReady} onclick={()=>alignFront()}>{frontAligned ? '정렬됨' : '앞 재정렬'}</button>
 				<button class="utility" aria-label="컨트롤러 설정" onclick={()=>{reset();settingsOpen=true;}}>⚙</button>
-				<button class="utility" aria-label="전체 화면" onclick={()=>fullscreen()}>⛶</button>
 				{#if !menuVisible}{#each pcMenu.actions as item}<button class="utility return" disabled={item.disabled} onclick={()=>command(item.id)}>{item.label}</button>{/each}{/if}
 				<span class="ready-light" aria-label="자세 조종 중"></span>
 			</div>

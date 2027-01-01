@@ -27,7 +27,6 @@
 	let touchInput = neutral;
 	let emberSession: ReturnType<typeof prepareEmberModule> | undefined;
 	let closing = $state(false);
-	let emberInputReady = false;
 	let controlsOpening = $state(false);
 	let controlsMessage = $state('');
 	let menuView = $state<'main' | 'controls' | 'online' | 'controller'>('main');
@@ -48,7 +47,6 @@
 			});
 			training.onHit((kind,slot) => { if (slot !== 0) return; if (emberSession) void emberSession.then(api => vibrateHit(kind,api), () => {}); else vibrateHit(kind); });
 			training.setTouchControls(() => touchInput);
-			if (embedded) training.suspendInput(true);
 		} catch {
 			error = '3D 화면을 시작하지 못했습니다. 브라우저에서 WebGL 2 지원을 확인해 주세요.';
 		}
@@ -59,20 +57,21 @@
 			if (!mounted) return;
 			if (event.type === 'input-configuration' && event.config) {
 				training?.configureInput(event.config);
-				emberInputReady = true;
 				training?.suspendInput(inputOverlays.size > 0);
 			}
 			if (event.type === 'input-settings' || event.type === 'chat-focus') {
 				if (event.open) inputOverlays.add(event.type);
 				else inputOverlays.delete(event.type);
 				overlayOpen = inputOverlays.size > 0;
-				training?.suspendInput(!emberInputReady || inputOverlays.size > 0);
+				training?.suspendInput(inputOverlays.size > 0);
 				if (event.type === 'input-settings' && !event.open && inputOverlays.size === 0) {
 					canvas?.focus({ preventScroll: true });
 				}
 			}
-		}).catch((error) => { emberSession = undefined; throw error; });
+		}).catch((error) => { emberSession = undefined; training?.configureInput(); training?.suspendInput(false); inputOverlays.clear(); overlayOpen=false; throw error; });
 	}
+
+	async function generateQr(content: string) { return (await getEmberSession()).qr.svg(content,{size:180,padding:4,ecl:'M'}); }
 
 	async function openControls() {
 		if (!embedded) {
@@ -165,7 +164,16 @@
 			launch();
 			if (embedded) void getEmberSession().catch((error) => { if (mounted) roomMessage = String(error); });
 		});
+		let chatOpening=false;
+		const chatShortcut=(event: KeyboardEvent)=>{
+			if(!room||overlayOpen||chatOpening||event.code!=='Enter'||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey||event.repeat||event.isComposing||event.defaultPrevented)return;
+			if(event.target instanceof HTMLElement&&event.target.closest('input,textarea,select,button,[contenteditable],[role=textbox]'))return;
+			event.preventDefault();event.stopImmediatePropagation();chatOpening=true;
+			void room.openChat().catch(()=>{roomMessage='채팅을 열 수 없습니다.';}).finally(()=>{chatOpening=false;});
+		};
+		window.addEventListener('keydown',chatShortcut);
 		return () => {
+			window.removeEventListener('keydown',chatShortcut);
 			mounted = false;
 			void closeRoom();
 			void emberSession?.then((ember) => ember.dispose(), () => {});
@@ -197,12 +205,11 @@
 						<div class="invites">
 							<small>Ember 서버 {room.serverOrigin}</small>
 							{#if menuView === 'online'}
-								<Invite title="플레이어 초대" url={room.inviteUrl} />
+								<Invite title="플레이어 초대" url={room.inviteUrl} generateQr={generateQr} />
 							{:else}
 								<p class="sensor-hint">{sensorContextHint}</p>
-								<Invite title="이 PC의 휴대폰 컨트롤러" url={room.controllerUrl} />
+								<Invite title="이 PC의 휴대폰 컨트롤러" url={room.controllerUrl} generateQr={generateQr} />
 							{/if}
-							<button class="pixel-button" onclick={() => { void room?.openChat().catch(() => { roomMessage = '채팅을 열 수 없습니다.'; }); }}>채팅</button>
 							<button class="pixel-button" onclick={closeRoom}>온라인 방 닫기</button>
 						</div>
 					{:else if embedded}
