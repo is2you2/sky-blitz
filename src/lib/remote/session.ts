@@ -1,3 +1,4 @@
+import type { HitKind } from './haptics';
 import { readControllerMenu, type ControllerMenu, type ControllerCommand } from './controller-menu';
 import { validAttitude, anchoredAttitude, horizontalAttitude, type Attitude } from '../flight/attitude';
 import { mergeControls } from './controls';
@@ -12,14 +13,13 @@ export const neutral: FlightControls = {
 const descriptor: RemoteDescriptor = {
 	version: 1, id: 'sky-blitz', title: 'Sky Blitz', layout: 'dual-stick', inputSettings: true, chat: true,
 	inputDefaults: {
-		keys: { a: 'KeyV', b: 'KeyC', l2: 'KeyZ', r2: 'KeyX', l1: 'KeyA', r1: 'KeyD' }
+		keys: { a: 'KeyV', b: 'KeyC', l2: 'KeyZ', r2: 'KeyX' }
 	},
 	display: { mode: 'adaptive', scaling: 'fit', pixelated: true },
 	controls: [
 		{ id: 'up', label: '기수 내리기' }, { id: 'down', label: '기수 올리기' },
 		{ id: 'left', label: '왼쪽 급선회' }, { id: 'right', label: '오른쪽 급선회' },
 		{ id: 'leftX', label: '좌우 급선회' }, { id: 'leftY', label: '기수 내리기·올리기' },
-		{ id: 'r1', label: '가속' }, { id: 'l1', label: '감속' },
 		{ id: 'l2', label: '미사일' }, { id: 'r2', label: '어뢰' }, { id: 'a', label: '아군 유닛 전환' }, { id: 'b', label: '플레어' }, { id: 'start', label: '메뉴' }
 	]
 };
@@ -204,7 +204,8 @@ export async function openSkyRoom(
 	setController: (read: () => FlightControls) => void,
 	localAttitude: () => CraftAttitude,
 	getControllerMenu: () => ControllerMenu,
-	controllerCommand: (action: ControllerCommand) => void
+	controllerCommand: (action: ControllerCommand) => void,
+	subscribeHit: (listener: (kind: HitKind, slot: number) => void) => () => void
 ) {
 	const roomId = randomCode(6);
 	let mobileUrl: string;
@@ -305,6 +306,9 @@ export async function openSkyRoom(
 			if (snapshot) peer.state.send(JSON.stringify(snapshot));
 		}
 	}, 50);
+	const detachHit = subscribeHit((kind,slot) => {
+		for (const peer of peers.values()) if (peer.slot === slot && peer.events?.readyState === 'open' && peer.events.bufferedAmount < 8192) peer.events.send(JSON.stringify({type:'hit',kind}));
+	});
 	const detachSound = subscribeSound((event) => {
 		for (const peer of peers.values()) {
 			if (!peer.controller && peer.events?.readyState === 'open' && peer.events.bufferedAmount < 65536) peer.events.send(JSON.stringify(event));
@@ -451,7 +455,7 @@ export async function openSkyRoom(
 		if (closed) return;
 		closed = true;
 		clearInterval(stateTimer);
-		detachSound();
+		detachSound();detachHit();
 		setController(()=>neutral);
 		for (const id of peers.keys()) drop(id);
 		unsubscribe();
@@ -476,6 +480,7 @@ export async function joinStateRoom(ember: EmberModule, options: {
 	read: () => FlightControls;
 	world: (state: WorldState) => void;
 	sound: (event: SoundEvent, slot: number) => void;
+	hit?: (kind: HitKind) => void;
 	status: (text: string, connected: boolean) => void;
 	chat: (message: {from: number; text: string; timestamp: string; name?: string}) => void;
 }) {
@@ -572,6 +577,7 @@ if(options.menu && events?.readyState==='open' && events.bufferedAmount<8192){
 				const controls=parse(packet.controls);
 				options.controllerInput?.({...neutral,...controls,attitude:validAttitude(controls?.attitude)} as FlightControls);
 			}
+			if (packet.type === 'hit' && (packet.kind === 'gun' || packet.kind === 'missile')) options.hit?.(packet.kind);
 			if (packet.type === 'sound') options.sound(packet as unknown as SoundEvent,slot);
 			if (packet.type === 'chat') options.chat(packet as unknown as {from:number;text:string;timestamp:string});
 		};

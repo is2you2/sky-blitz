@@ -6,6 +6,7 @@
 	import { joinStateRoom, neutral } from './session';
 	import { sensorContextHint } from './sensor-context';
 	import type { ControllerMenu, ControllerCommand } from './controller-menu';
+	import { vibrateHit } from './haptics';
 	import Invite from './Invite.svelte';
 	import { mergeControls } from './controls';
 	import { connectEmberModule } from './ember-sdk';
@@ -75,6 +76,7 @@
 			});
 			const joined=await joinStateRoom(api,{
 				read:()=>readControls(false),
+				hit:kind=>vibrateHit(kind,api),
 				menu:controllerMenu,onCommand:handleControllerCommand,
 				paired:url=>{controllerUrl=url;},
 				controllerInput:controls=>{pairedInput=controls;pairedAt=performance.now();},

@@ -1,3 +1,4 @@
+import type { HitKind } from '../remote/haptics';
 import { followAttitude } from './attitude';
 import { mergeControls } from '../remote/controls';
 import { damageBarDuration, recordDamage, trailingHealth, type DamageBar } from './damage-bar';
@@ -136,9 +137,10 @@ const fighterSpeedRatio = 0.8;
 const carrierLaunchInterval = 12;
 const carrierFighterLimit = 3;
 
-function moveAircraft(pilot: Pick<Aircraft, 'speed' | 'object' | 'airframe' | 'direction'>, dt: number, controls: FlightControls) {
+function moveAircraft(pilot: Pick<Aircraft, 'speed' | 'object' | 'airframe' | 'direction'>, dt: number, controls: FlightControls, clearance: number) {
 	const turn = new THREE.Quaternion();
-	pilot.speed = THREE.MathUtils.clamp(pilot.speed + controls.throttle * 36 * dt, 32, 120);
+	const targetSpeed = clearance <= lowAltitudeThreshold ? 32 : 120;
+	pilot.speed = THREE.MathUtils.clamp(pilot.speed + THREE.MathUtils.clamp(targetSpeed - pilot.speed, -36 * dt, 36 * dt), 32, 120);
 	if (controls.attitude) {
 		followAttitude(pilot.object.quaternion, controls.attitude, dt);
 		pilot.airframe.rotation.z = THREE.MathUtils.damp(pilot.airframe.rotation.z, 0, 9, dt);
@@ -193,6 +195,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	const aircraft = new Set([local.craft]);
 	const reserves = new Set<Aircraft>();
 	const retired = new Set<Aircraft>();
+	const hitListeners = new Set<(kind: HitKind, slot: number) => void>();
 	const soundListeners = new Set<(event: SoundEvent) => void>();
 	const audio = createFlightAudio(local.craft.object.position, (effect, position, slot, intensity) => {
 		if (!remote) for (const listener of soundListeners) listener({ type: 'sound', effect, at: hudTime, position: position?.toArray(), slot, intensity });
@@ -828,6 +831,8 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 	}
 
 	function hitPilot(pilot: Aircraft, shot: Shot, point: THREE.Vector3) {
+		const owner = [...pilots].find(owner => owner.craft === pilot);
+		if (owner && pilot.health > 0 && (shot.kind === 'gun' || shot.kind === 'missile')) for (const listener of hitListeners) listener(shot.kind,owner.slot);
 		if (shot.kind === 'missile') {
 			startHitSmoke(pilot.object);
 			audio.play('missileHit', point);
@@ -961,7 +966,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 
 	function stepPilot(pilot: Aircraft, dt: number, controls: FlightControls, allowGuns = true) {
 		if (pilot.state !== 'flying') return;
-		moveAircraft(pilot, dt, controls);
+		moveAircraft(pilot, dt, controls, pilot.object.position.y - groundAt(pilot.object.position.x,pilot.object.position.z));
 		if (pilot.object.position.y <= groundAt(pilot.object.position.x, pilot.object.position.z) + 1.2) {
 			impact(pilot, pilot.fallVelocity.copy(pilot.direction).multiplyScalar(pilot.speed));
 			return;
@@ -1697,7 +1702,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 			predictionAccumulator += dt;
 			const controls = predictionControls?.() ?? input.read();
 			while (predictionAccumulator >= tick) {
-				moveAircraft(local.craft,tick,controls);
+				moveAircraft(local.craft,tick,controls,local.craft.object.position.y-groundAt(local.craft.object.position.x,local.craft.object.position.z));
 				predictionAccumulator -= tick;
 			}
 			const amount = 1 - Math.exp(-6 * dt);
@@ -1927,6 +1932,7 @@ export function startTraining(canvas: HTMLCanvasElement, modelUrl: (kind: Model)
 		setRemoteMenu(open: () => void) { remoteMenu = open; },
 		setPredictionControls(read: () => FlightControls) { predictionControls = read; },
 		readControls: input.read, unlockAudio: audio.unlock,
+		onHit(listener: (kind: HitKind, slot: number) => void) { hitListeners.add(listener); return () => { hitListeners.delete(listener); }; },
 		onSound(listener: (event: SoundEvent) => void) { soundListeners.add(listener); return () => { soundListeners.delete(listener); }; }, configureInput: input.configure, suspendInput: input.suspend, dispose() {
 		active = false;
 		profiler.dispose();

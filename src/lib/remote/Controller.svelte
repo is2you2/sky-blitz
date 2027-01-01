@@ -8,8 +8,9 @@
 	import { joinStateRoom, neutral } from './session';
 	import { mergeControls } from './controls';
 	import type { ControllerMenu, ControllerCommand } from './controller-menu';
+	import { vibrateHit } from './haptics';
 	import { controllerLayout } from './controller-layout';
-	let sensitivity=$state(1);
+	let sensitivity=$state(2.5);
 	let pcMenu=$state<ControllerMenu>({view:'play',actions:[]});
 	const menuVisible=$derived(pcMenu.view!=='play');
 	let command:(action:ControllerCommand)=>void=()=>{};
@@ -31,7 +32,7 @@
 	let alignFront:()=>void=()=>{};
 	let frontAligned=$state(false);
 	let stopSensors:()=>void=()=>{};
-	const leftActions=[['flare','플레어'],['accelerate','가속'],['brake','감속']];
+	const leftActions=[['flare','플레어']];
 	const rightActions=[['missile','미사일'],['torpedo','어뢰'],['switchUnit','기체 전환']];
 	function reset(){held=new Map();}
 	function button(event:PointerEvent,action:string){
@@ -42,7 +43,7 @@
 	}
 	onMount(()=>{
 		let stopped=false;
-		try{sensitivity=steeringSensitivity(Number(localStorage.getItem('sky-blitz.controller.sensitivity')??1));}catch{};
+		try{sensitivity=steeringSensitivity(Number(localStorage.getItem('sky-blitz.controller.sensitivity')??2.5));}catch{};
 		let pose:Quaternion|undefined,lastSample=0,calibration=0;
 		let hasReference=false;
 		const steering=createTiltSteering();
@@ -152,10 +153,10 @@
 					if(!connected||blocked||panelOpen||menuVisible||document.hidden)return neutral;
 					const down=(action:string)=>[...held.values()].includes(action);
 					return mergeControls(keyboard.read(),{...neutral,attitude:sensorReady&&pose&&hasReference&&performance.now()-lastSample<250?steering.update(pose,dt,sensitivity):undefined,calibration,
-						throttle:Number(down('accelerate'))-Number(down('brake')),missile:down('missile'),
+						throttle:0,missile:down('missile'),
 						torpedo:down('torpedo'),flare:down('flare'),switchUnit:down('switchUnit')});
 				},
-				world:()=>{},sound:()=>{},
+				world:()=>{},sound:()=>{},hit:kind=>vibrateHit(kind,api),
 				status:(text,ready)=>{message=text;connected=ready;if(!ready)reset();},
 				chat:record=>{void api.chat.publish(record).catch(()=>{});}
 			});
@@ -226,7 +227,7 @@
 	.viewport{position:fixed;inset:0;overflow:hidden;background:var(--ui-ink);color:var(--ui-text);user-select:none;touch-action:none;overscroll-behavior:none;-webkit-touch-callout:none}
 	.surface{position:absolute;top:50%;left:50%;transform-origin:center;overflow:hidden}
 	.pad{position:absolute;inset:0 0 44px;display:grid;grid-template-columns:minmax(0,1fr) clamp(48px,7%,64px) minmax(0,1fr);padding:8px;gap:8px;box-sizing:border-box}.disabled{opacity:.4}
-	.hand.menu{grid-template-rows:none;grid-auto-rows:1fr}.action:disabled{opacity:.4;cursor:default}.hand{display:grid;grid-template-rows:2fr 1fr 1fr;gap:8px;min-width:0;min-height:0}.left{grid-column:1}.right{grid-column:3}
+	.hand.menu{grid-template-rows:none;grid-auto-rows:1fr}.action:disabled{opacity:.4;cursor:default}.hand{display:grid;grid-template-rows:2fr 1fr 1fr;gap:8px;min-width:0;min-height:0}.left{grid-column:1}.hand.left:not(.menu){grid-template-rows:1fr}.right{grid-column:3}
 	.action{width:100%;height:100%;min-height:0;border:4px solid var(--ui-line);background:#193946;color:var(--ui-text);font:inherit;font-size:clamp(20px,5dvh,36px);font-weight:bold;touch-action:none;-webkit-tap-highlight-color:transparent;cursor:pointer}
 	.action.primary{font-size:clamp(28px,7dvh,48px)}.action.missile{border-color:var(--ui-gold);background:#564a2a;color:#ffe9a3}.action.flare{border-color:var(--ui-teal);background:#1c514f;color:#b5fff1}
 	.action.pressed{background:var(--ui-gold);color:var(--ui-ink);border-color:#fff4d8;box-shadow:inset 0 0 0 6px var(--ui-ink)}

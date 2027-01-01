@@ -3,6 +3,7 @@
 	import { asset } from '$app/paths';
 	import VirtualGamepad from '#lib/flight/VirtualGamepad.svelte';
 	import { neutral } from '#lib/remote/session.ts';
+	import { vibrateHit } from '#lib/remote/haptics.ts';
 	import ControlGuide from '#lib/flight/ControlGuide.svelte';
 	import { startTraining, type FlightStatus } from '#lib/flight/training.ts';
 
@@ -45,6 +46,7 @@
 			}, () => {
 				error = '기체 모델을 불러오지 못했습니다.';
 			});
+			training.onHit((kind,slot) => { if (slot !== 0) return; if (emberSession) void emberSession.then(api => vibrateHit(kind,api), () => {}); else vibrateHit(kind); });
 			training.setTouchControls(() => touchInput);
 			if (embedded) training.suspendInput(true);
 		} catch {
@@ -105,7 +107,7 @@
 			const opened = await openSkyRoom(ember, training.joinPilot, (message) => {
 				room = undefined;
 				roomMessage = message;
-			}, training.onSound, training.setControllerInput, training.localAttitude, controllerMenu, handleControllerCommand);
+			}, training.onSound, training.setControllerInput, training.localAttitude, controllerMenu, handleControllerCommand, training.onHit);
 			if (!mounted) { await opened.close().catch(() => {}); return; }
 			room = opened;
 		} catch (failure) {

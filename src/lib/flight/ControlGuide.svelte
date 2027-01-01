@@ -6,8 +6,6 @@
 		{ id: 'down', label: '기수 올리기', key: 'S / ↓', pad: '왼쪽 스틱 아래' },
 		{ id: 'left', label: '왼쪽 급선회', key: '←', pad: '왼쪽 스틱 왼쪽' },
 		{ id: 'right', label: '오른쪽 급선회', key: '→', pad: '왼쪽 스틱 오른쪽' },
-		{ id: 'r1', label: '가속', key: 'D', pad: 'RB' },
-		{ id: 'l1', label: '감속', key: 'A', pad: 'LB' },
 		{ id: 'l2', label: '미사일', key: 'Z', pad: 'LT' },
 		{ id: 'r2', label: '어뢰', key: 'X', pad: 'RT' },
 		{ id: 'b', label: '플레어', key: 'C', pad: 'B / ○' },

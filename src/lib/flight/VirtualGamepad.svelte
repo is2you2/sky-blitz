@@ -7,10 +7,10 @@
 	let held = $state<string[]>([]);
 	const pointers = new Map<number, string>();
 	let stickPointer: number | undefined;
-	const actions = [['flare', '플레어'], ['accelerate', '가속'], ['brake', '감속'], ['missile', '미사일'], ['torpedo', '어뢰'], ['switchUnit', '기체 전환']];
+	const actions = [['flare', '플레어'], ['missile', '미사일'], ['torpedo', '어뢰'], ['switchUnit', '기체 전환']];
 	function publish() {
 		held = [...pointers.values()];
-		onchange({ pitch: -y, yaw: -x, roll: 0, throttle: Number(held.includes('accelerate')) - Number(held.includes('brake')), missile: held.includes('missile'), torpedo: held.includes('torpedo'), flare: held.includes('flare'), switchUnit: held.includes('switchUnit'), gamepad: false });
+		onchange({ pitch: -y, yaw: -x, roll: 0, throttle: 0, missile: held.includes('missile'), torpedo: held.includes('torpedo'), flare: held.includes('flare'), switchUnit: held.includes('switchUnit'), gamepad: false });
 	}
 	function reset() { pointers.clear(); stickPointer = undefined; x = y = 0; publish(); }
 	function press(event: PointerEvent, action: string) {
@@ -54,9 +54,9 @@
 	<div class="virtual-pad" aria-label="가상 게임 패드">
 		<div class="left">
 			<button class="stick" aria-label="방향 스틱: 위로 밀면 하강" onpointerdown={steer} onpointermove={steer} onpointerup={release} onpointercancel={release} onlostpointercapture={release}><span style:transform={`translate(${x * 30}px, ${y * 30}px)`}>✥</span></button>
-			<div class="throttle">{#each actions.slice(0, 3) as [action, label]}<button class="pixel-button" class:held={held.includes(action)} onpointerdown={event => press(event, action)} onpointerup={release} onpointercancel={release} onlostpointercapture={release}>{label}</button>{/each}</div>
+			<div class="throttle">{#each actions.slice(0, 1) as [action, label]}<button class="pixel-button" class:held={held.includes(action)} onpointerdown={event => press(event, action)} onpointerup={release} onpointercancel={release} onlostpointercapture={release}>{label}</button>{/each}</div>
 		</div>
-		<div class="weapons">{#each actions.slice(3) as [action, label]}<button class="pixel-button" class:held={held.includes(action)} onpointerdown={event => press(event, action)} onpointerup={release} onpointercancel={release} onlostpointercapture={release}>{label}</button>{/each}</div>
+		<div class="weapons">{#each actions.slice(1) as [action, label]}<button class="pixel-button" class:held={held.includes(action)} onpointerdown={event => press(event, action)} onpointerup={release} onpointercancel={release} onlostpointercapture={release}>{label}</button>{/each}</div>
 	</div>
 {/if}
 

@@ -93,7 +93,7 @@ export function bindFlightInput(restart: () => void) {
 				pitch: (Number(pitchUp) - Number(pitchDown)) || -mappedAxis('leftY', 1),
 				yaw: (Number(digital('left', 'ArrowLeft')) - Number(digital('right', 'ArrowRight'))) || -mappedAxis('leftX', 0),
 				roll: 0,
-				throttle: (Number(key('r1', 'KeyD')) - Number(key('l1', 'KeyA'))) || mappedButton('r1', 5) - mappedButton('l1', 4),
+				throttle: 0,
 				missile: key('l2', 'KeyZ') || mappedButton('l2', 6) > 0.5,
 				torpedo: key('r2', 'KeyX') || mappedButton('r2', 7) > 0.5,
 				switchUnit: key('a', 'KeyV') || mappedButton('a', 0) > 0.5,
